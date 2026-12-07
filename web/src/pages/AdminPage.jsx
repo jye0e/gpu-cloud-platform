@@ -5,26 +5,36 @@
  * - GPU 资源概览
  */
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, Navigate } from 'react-router-dom'
 import {
   Shield, Users, Cpu, Plus, Copy, RefreshCw,
-  HardDrive, Server, Activity, LogOut, Pencil, Search
+  Server, Activity, LogOut, Pencil, Search, Trash2, KeyRound,
+  Eye, EyeOff
 } from 'lucide-react'
 import {
   Card, Button, Input, Select, StatusBadge, Modal,
   toast, PageLoader, EmptyState, Progress, copyText
 } from '../components/ui'
-import { adminApi } from '../api/client'
+import {
+  adminApi, hasAdminSession, clearAdminSession,
+} from '../api/client'
 
 export default function AdminPage() {
   const navigate = useNavigate()
   const [tenants, setTenants] = useState([])
   const [gpuData, setGpuData] = useState(null)
+  const [nodes, setNodes] = useState([])
   const [loading, setLoading] = useState(true)
   const [showCreate, setShowCreate] = useState(false)
   const [creating, setCreating] = useState(false)
   const [newTenantResult, setNewTenantResult] = useState(null)
+  const [rotatedKey, setRotatedKey] = useState(null)
+  const [busyTenantId, setBusyTenantId] = useState(null)
+  const [removingNodeId, setRemovingNodeId] = useState(null)
+  const mountedRef = useRef(true)
+  const fetchingRef = useRef(false)
+  const adminToken = hasAdminSession()
 
   // 创建表单
   const [form, setForm] = useState({
@@ -51,30 +61,40 @@ export default function AdminPage() {
 
   // 搜索关键词
   const [searchKeyword, setSearchKeyword] = useState('')
+  const [showDeleted, setShowDeleted] = useState(false)
 
-  const adminToken = localStorage.getItem('adminToken')
+  const fetchData = useCallback(async () => {
+    if (fetchingRef.current) return
+    fetchingRef.current = true
+    try {
+      const [t, g, n] = await Promise.all([
+        adminApi.listTenants(showDeleted),
+        adminApi.getGpuOverview().catch(() => null),
+        adminApi.listNodes().catch(() => ({ nodes: [] })),
+      ])
+      if (!mountedRef.current) return
+      setTenants(t || [])
+      setGpuData(g)
+      setNodes(n.nodes || [])
+    } catch (err) {
+      if (mountedRef.current) toast(`获取数据失败: ${err.message}`, 'error')
+    } finally {
+      fetchingRef.current = false
+      if (mountedRef.current) setLoading(false)
+    }
+  }, [showDeleted])
+
+  useEffect(() => {
+    mountedRef.current = true
+    if (adminToken) fetchData()
+    return () => {
+      mountedRef.current = false
+    }
+  }, [adminToken, fetchData])
+
   if (!adminToken) {
     return <Navigate to="/login" replace />
   }
-
-  const fetchData = async () => {
-    try {
-      const [t, g] = await Promise.all([
-        adminApi.listTenants(),
-        adminApi.getGpuOverview().catch(() => null),
-      ])
-      setTenants(t || [])
-      setGpuData(g)
-    } catch (err) {
-      toast('获取数据失败', 'error')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  useEffect(() => {
-    fetchData()
-  }, [])
 
   // 搜索过滤
   const filteredTenants = tenants.filter(t => {
@@ -84,6 +104,7 @@ export default function AdminPage() {
   })
 
   const handleCreate = async () => {
+    if (creating) return
     if (!form.name.trim()) {
       toast('请输入租户名称', 'warning')
       return
@@ -117,12 +138,37 @@ export default function AdminPage() {
   }
 
   const handleStatusChange = async (tenantId, newStatus) => {
+    if (busyTenantId) return
+    setBusyTenantId(tenantId)
     try {
       await adminApi.updateTenantStatus(tenantId, newStatus)
       toast('状态已更新', 'success')
-      fetchData()
+      await fetchData()
     } catch (err) {
       toast(`操作失败: ${err.message}`, 'error')
+    } finally {
+      setBusyTenantId(null)
+    }
+  }
+
+  const handleRotateKey = async (tenant) => {
+    if (busyTenantId) return
+    if (!window.confirm(
+      `确认为租户 ${tenant.name} 轮换 API Key？\n旧 API Key 和该租户已签发的登录凭证将立即失效，新 Key 仅展示一次。`
+    )) return
+
+    setBusyTenantId(tenant.tenant_id)
+    try {
+      const resp = await adminApi.rotateTenantKey(tenant.tenant_id)
+      setRotatedKey({
+        tenant_id: resp.tenant_id,
+        name: tenant.name,
+        api_key: resp.api_key,
+      })
+    } catch (err) {
+      toast(`轮换失败: ${err.message}`, 'error')
+    } finally {
+      setBusyTenantId(null)
     }
   }
 
@@ -139,6 +185,7 @@ export default function AdminPage() {
   }
 
   const handleSaveQuota = async () => {
+    if (savingQuota || !editTenant) return
     setSavingQuota(true)
     try {
       await adminApi.updateTenantQuota(editTenant.tenant_id, {
@@ -159,9 +206,40 @@ export default function AdminPage() {
     }
   }
 
+  const handleRemoveNode = async (node) => {
+    if (removingNodeId) return
+    if (!window.confirm(
+      `确认移除节点 ${node.name}（${node.ip}）？\n移除后该节点不再参与调度；节点上仍存在的容器不会被自动处置。`
+    )) return
+    setRemovingNodeId(node.node_id)
+    try {
+      await adminApi.removeNode(node.node_id)
+      toast('节点已移除', 'success')
+      await fetchData()
+    } catch (err) {
+      toast(`移除失败: ${err.message}`, 'error')
+    } finally {
+      setRemovingNodeId(null)
+    }
+  }
+
+  const resetCreateForm = () => {
+    setForm({
+      name: '', gpu_memory_util: 0.4, max_model_len: 4096,
+      storage_quota_gb: 50, qps_limit: 10, max_concurrent_services: 5,
+      gpu_device_ids: '',
+    })
+  }
+
+  const closeCreateModal = () => {
+    if (creating) return
+    setShowCreate(false)
+    setNewTenantResult(null)
+  }
+
   const handleLogout = () => {
-    localStorage.removeItem('adminToken')
-    navigate('/login')
+    clearAdminSession()
+    navigate('/login', { replace: true })
   }
 
   if (loading) return <PageLoader />
@@ -197,11 +275,12 @@ export default function AdminPage() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {gpuData.gpus?.map(gpu => (
-                <div key={gpu.gpu_id} className="p-4 bg-slate-700/50 rounded-xl">
+                <div key={`${gpu.node ? gpu.node + '-' : ''}gpu-${gpu.gpu_id}`} className="p-4 bg-slate-700/50 rounded-xl">
                   <div className="flex items-center justify-between mb-3">
                     <div className="flex items-center gap-2">
                       <Server className="w-4 h-4 text-brand-300" />
                       <span className="text-sm font-medium text-slate-200">GPU {gpu.gpu_id}</span>
+                      {gpu.node && <span className="text-xs text-slate-500">@ {gpu.node}</span>}
                     </div>
                     <span className="text-xs text-slate-500">{gpu.name}</span>
                   </div>
@@ -230,29 +309,106 @@ export default function AdminPage() {
           </Card>
         )}
 
+        {/* 节点管理（集群模式） */}
+        {nodes.length > 0 && (
+          <Card className="p-6">
+            <div className="flex items-center justify-between mb-5">
+              <div className="flex items-center gap-2">
+                <Server className="w-5 h-5 text-brand-300" />
+                <h3 className="font-semibold text-slate-100">计算节点</h3>
+                <span className="text-sm text-slate-500">({nodes.length})</span>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full">
+                <thead>
+                  <tr className="border-b border-slate-700">
+                    <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">节点</th>
+                    <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">状态</th>
+                    <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">GPU</th>
+                    <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">可用显存</th>
+                    <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">容器数</th>
+                    <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">最后心跳</th>
+                    <th className="text-right py-3 px-2 text-xs font-medium text-slate-400">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {nodes.map(n => (
+                    <tr key={n.node_id} className="border-b border-slate-700 hover:bg-slate-700/30">
+                      <td className="py-3 px-2">
+                        <div>
+                          <p className="text-sm font-medium text-slate-200">{n.name}</p>
+                          <p className="text-xs text-slate-500 font-mono">{n.ip}:{n.agent_port}</p>
+                        </div>
+                      </td>
+                      <td className="py-3 px-2"><StatusBadge status={n.status} /></td>
+                      <td className="py-3 px-2 text-sm text-slate-300">{n.gpu_count}</td>
+                      <td className="py-3 px-2 text-sm text-slate-300">
+                        {Math.round(n.gpu_total_free_mb / 1024)} GB
+                      </td>
+                      <td className="py-3 px-2 text-sm text-slate-300">{n.container_count}</td>
+                      <td className="py-3 px-2 text-xs text-slate-500">
+                        {n.last_heartbeat
+                          ? new Date(n.last_heartbeat).toLocaleString('zh-CN')
+                          : '-'}
+                      </td>
+                      <td className="py-3 px-2 text-right">
+                        <button
+                          onClick={() => handleRemoveNode(n)}
+                          disabled={removingNodeId === n.node_id}
+                          className="p-1.5 rounded-lg hover:bg-slate-700 text-slate-500 hover:text-red-400 transition-colors disabled:opacity-50"
+                          title="移除节点"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        )}
+
         {/* 租户管理 */}
         <Card className="p-6">
-          <div className="flex items-center justify-between mb-5">
-            <div className="flex items-center gap-2">
-              <Users className="w-5 h-5 text-brand-300" />
-              <h3 className="font-semibold text-slate-100">租户管理</h3>
-              <span className="text-sm text-slate-500">({tenants.length})</span>
-            </div>
-          <Button onClick={() => setShowCreate(true)} size="sm">
-            <Plus className="w-4 h-4" /> 创建租户
-          </Button>
-        </div>
+          <div className="flex items-center gap-2 mb-5">
+            <Users className="w-5 h-5 text-brand-300" />
+            <h3 className="font-semibold text-slate-100">租户管理</h3>
+            <span className="text-sm text-slate-500">({tenants.length})</span>
+          </div>
 
-        {/* 搜索栏 */}
-        <div className="relative mb-4">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
-          <input
-            type="text"
-            placeholder="搜索租户名称或 ID..."
-            value={searchKeyword}
-            onChange={(e) => setSearchKeyword(e.target.value)}
-            className="w-full pl-9 pr-3.5 py-2 rounded-lg border border-slate-600 text-sm focus:outline-none focus:ring-2 focus:ring-slate-400 focus:border-transparent transition-all bg-slate-800"
-          />
+        {/* 列表工具栏：过滤与操作集中一行 */}
+        <div className="flex items-center gap-3 mb-4 flex-wrap">
+          <div className="relative w-80 max-w-full">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+            <input
+              type="text"
+              placeholder="搜索租户名称或 ID..."
+              value={searchKeyword}
+              onChange={(e) => setSearchKeyword(e.target.value)}
+              className="w-full pl-9 pr-3.5 py-2 rounded-lg border border-slate-600 text-sm focus:outline-none focus:ring-2 focus:ring-slate-400 focus:border-transparent transition-all bg-slate-800"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowDeleted(v => !v)}
+            aria-pressed={showDeleted}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg border text-sm transition-colors ${
+              showDeleted
+                ? 'bg-brand-600/15 border-brand-500 text-brand-300'
+                : 'border-slate-600 text-slate-400 hover:border-slate-500 hover:text-slate-300'
+            }`}
+          >
+            {showDeleted ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            显示已删除
+          </button>
+          <div className="ml-auto">
+            <Button onClick={() => setShowCreate(true)} size="sm">
+              <Plus className="w-4 h-4" /> 创建租户
+            </Button>
+          </div>
         </div>
 
         {filteredTenants.length === 0 ? (
@@ -268,7 +424,6 @@ export default function AdminPage() {
               <thead>
                 <tr className="border-b border-slate-700">
                   <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">租户</th>
-                  <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">API Key</th>
                   <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">状态</th>
                   <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">GPU 显存</th>
                   <th className="text-left py-3 px-2 text-xs font-medium text-slate-400">存储配额</th>
@@ -287,22 +442,6 @@ export default function AdminPage() {
                           <p className="text-xs text-slate-500 font-mono">{t.tenant_id}</p>
                         </div>
                       </td>
-                      <td className="py-3 px-2">
-                        <div className="flex items-center gap-2">
-                          <p className="text-xs font-mono text-slate-300 max-w-[120px] truncate">
-                            {t.api_key ? t.api_key : '-'}
-                          </p>
-                          {t.api_key && (
-                            <button
-                              onClick={() => handleCopy(t.api_key, 'API Key')}
-                              className="p-1 hover:bg-slate-700 rounded transition-colors"
-                              title="复制 API Key"
-                            >
-                              <Copy className="w-3 h-3 text-slate-500" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
                       <td className="py-3 px-2"><StatusBadge status={t.status} /></td>
                       <td className="py-3 px-2 text-sm text-slate-300">{Math.round(t.gpu_memory_util * 100)}%</td>
                       <td className="py-3 px-2 text-sm text-slate-300">{t.storage_quota_gb} GB</td>
@@ -314,14 +453,24 @@ export default function AdminPage() {
                       <td className="py-3 px-2 text-right">
                         <div className="flex items-center gap-2 justify-end">
                           <button
+                            onClick={() => handleRotateKey(t)}
+                            disabled={Boolean(busyTenantId)}
+                            className="p-1.5 rounded-lg hover:bg-slate-700 text-slate-500 hover:text-amber-300 transition-colors disabled:opacity-50"
+                            title="轮换 API Key（仅展示一次）"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                          </button>
+                          <button
                             onClick={() => handleEditQuota(t)}
-                            className="p-1.5 rounded-lg hover:bg-slate-700 text-slate-500 hover:text-brand-300 transition-colors"
+                            disabled={Boolean(busyTenantId)}
+                            className="p-1.5 rounded-lg hover:bg-slate-700 text-slate-500 hover:text-brand-300 transition-colors disabled:opacity-50"
                             title="编辑资源配额"
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
                           <Select
                             value={t.status}
+                            disabled={Boolean(busyTenantId)}
                             onChange={(e) => handleStatusChange(t.tenant_id, e.target.value)}
                             options={[
                               { value: 'active', label: '正常' },
@@ -344,7 +493,7 @@ export default function AdminPage() {
       {/* 创建租户弹窗 */}
       <Modal
         open={showCreate}
-        onClose={() => { setShowCreate(false); setNewTenantResult(null) }}
+        onClose={closeCreateModal}
         title={newTenantResult ? '租户创建成功' : '创建租户'}
         size="lg"
       >
@@ -369,35 +518,29 @@ export default function AdminPage() {
 
               <div className="p-3 bg-slate-700/50 rounded-lg">
                 <div className="flex items-center justify-between mb-1">
-                  <span className="text-xs text-slate-400">API Key</span>
+                  <span className="text-xs text-slate-400">API Key（租户登录凭证）</span>
                   <button onClick={() => handleCopy(newTenantResult.api_key, 'API Key')} className="text-xs text-brand-400 hover:underline">
                     <Copy className="w-3 h-3 inline" /> 复制
                   </button>
                 </div>
                 <p className="text-sm font-mono text-slate-200 break-all">{newTenantResult.api_key}</p>
               </div>
-
-              <div className="p-3 bg-slate-700 rounded-lg border border-slate-600">
-                <div className="flex items-center justify-between mb-1">
-                  <span className="text-xs text-slate-100 font-medium">Access Token（租户登录用）</span>
-                  <button onClick={() => handleCopy(newTenantResult.access_token, 'Access Token')} className="text-xs text-brand-400 hover:underline">
-                    <Copy className="w-3 h-3 inline" /> 复制
-                  </button>
-                </div>
-                <p className="text-sm font-mono text-slate-200 break-all">{newTenantResult.access_token}</p>
-              </div>
             </div>
 
-            <p className="text-xs text-slate-500">
-              ⚠️ Access Token 仅展示一次，请妥善保存。租户使用此 Token 登录管控台。
+            <p className="text-xs text-amber-400">
+              ⚠️ API Key 仅展示这一次，关闭后无法再次查看；请立即复制并通过安全方式交给租户。
             </p>
 
             <div className="flex gap-3">
-              <Button variant="outline" className="flex-1" onClick={() => { setShowCreate(false); setNewTenantResult(null); setForm({ name: '', gpu_memory_util: 0.4, max_model_len: 4096, storage_quota_gb: 50, qps_limit: 10, max_concurrent_services: 5, gpu_device_ids: '' }) }}>
-                继续创建
+              <Button
+                variant="outline"
+                className="flex-1"
+                onClick={() => { resetCreateForm(); setNewTenantResult(null) }}
+              >
+                再创建一个
               </Button>
-              <Button className="flex-1" onClick={() => { setShowCreate(false); setNewTenantResult(null) }}>
-                完成
+              <Button className="flex-1" onClick={closeCreateModal}>
+                我已保存，关闭
               </Button>
             </div>
           </div>
@@ -461,11 +604,44 @@ export default function AdminPage() {
             </div>
 
             <div className="flex gap-3 pt-2">
-              <Button variant="outline" className="flex-1" onClick={() => setShowCreate(false)}>取消</Button>
+              <Button variant="outline" className="flex-1" onClick={closeCreateModal} disabled={creating}>取消</Button>
               <Button className="flex-1" onClick={handleCreate} loading={creating}>
                 <Plus className="w-4 h-4" /> 创建租户
               </Button>
             </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* 轮换 API Key：仅本次响应展示 */}
+      <Modal
+        open={!!rotatedKey}
+        onClose={() => setRotatedKey(null)}
+        title="API Key 已轮换"
+        size="md"
+      >
+        {rotatedKey && (
+          <div className="space-y-4">
+            <div className="p-3 bg-amber-900/30 border border-amber-800 rounded-lg text-xs text-amber-300">
+              旧 API Key 与该租户已签发的 JWT 已失效。新 API Key 仅展示这一次，关闭后无法再次查看。
+            </div>
+            <div className="p-3 bg-slate-700/50 rounded-lg">
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs text-slate-400">
+                  {rotatedKey.name} · {rotatedKey.tenant_id}
+                </span>
+                <button
+                  onClick={() => handleCopy(rotatedKey.api_key, '新 API Key')}
+                  className="text-xs text-brand-400 hover:underline"
+                >
+                  <Copy className="w-3 h-3 inline" /> 复制
+                </button>
+              </div>
+              <p className="text-sm font-mono text-slate-200 break-all">{rotatedKey.api_key}</p>
+            </div>
+            <Button className="w-full" onClick={() => setRotatedKey(null)}>
+              我已保存，关闭
+            </Button>
           </div>
         )}
       </Modal>

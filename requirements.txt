@@ -15,7 +15,11 @@ passlib[bcrypt]==1.7.4
 # --- 数据库 ---
 sqlalchemy==2.0.30
 aiosqlite==0.20.0
-alembic==1.13.1
+asyncpg==0.31.0
+alembic==1.19.1
+
+# --- Redis（集群限流/分布式锁/跨实例状态） ---
+redis==6.4.0
 
 # --- Docker SDK ---
 docker==7.1.0

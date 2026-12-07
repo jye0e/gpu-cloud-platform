@@ -21,7 +21,7 @@ from app.models import (
     DeployedService,
     ServiceStatus,
 )
-from app.services import docker_service, resource_service
+from app.services import docker_service, resource_service, upload_service
 from app.services.docker_service import (
     deploy_service,
     stop_service,
@@ -83,6 +83,25 @@ async def list_models(
     }
 
 
+@router.delete(
+    "/models/{model_id}",
+    summary="删除未被服务引用的模型",
+)
+async def delete_model(
+    model_id: int,
+    tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        await upload_service.delete_model(db, tenant, model_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await log_audit(db, tenant.id, "model_delete", resource=str(model_id))
+    return {"message": "模型已删除"}
+
+
 @router.post(
     "/deploy",
     response_model=DeployResponse,
@@ -94,24 +113,14 @@ async def deploy_model(
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
-    # 1. 检查资源配额
-    try:
-        await resource_service.check_tenant_can_deploy(db, tenant)
-    except ValueError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-
-    # 2. 显存利用率不得超过管理员为租户配置的上限
-    requested_util = float(req.deploy_params.get("gpu_memory_utilization", 0.4))
+    requested_util = req.deploy_params.gpu_memory_utilization
     if requested_util > tenant.gpu_memory_util + 1e-6:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"GPU 显存利用率 {requested_util:.2f} 超过租户上限 "
-                f"{tenant.gpu_memory_util:.2f}，请联系管理员调整"
-            ),
-        )
+        raise HTTPException(status_code=400, detail="GPU 显存利用率超过租户上限")
+    if req.deploy_params.max_model_len > tenant.max_model_len:
+        raise HTTPException(status_code=400, detail="max_model_len 超过租户上限")
+    if req.engine_type == "custom" and not req.custom_image:
+        raise HTTPException(status_code=400, detail="自定义引擎必须提供 custom_image")
 
-    # 3. 查找模型
     result = await db.execute(
         select(TenantModel).where(
             TenantModel.id == req.model_id,
@@ -122,17 +131,38 @@ async def deploy_model(
     if model is None:
         raise HTTPException(status_code=404, detail="模型不存在")
 
-    # 4. 创建服务记录
-    service = DeployedService(
-        tenant_id=tenant.id,
-        model_id=model.id,
-        service_name=req.service_name,
-        engine_type=req.engine_type,
-        deploy_params=req.deploy_params,
-        status=ServiceStatus.PENDING,
-    )
-    db.add(service)
-    await db.flush()
+    deploy_params = req.deploy_params.model_dump()
+    if req.custom_image:
+        deploy_params["custom_image"] = req.custom_image
+    from app.core.tenant_locks import tenant_operation_lock
+    from sqlalchemy.exc import IntegrityError
+
+    try:
+        async with tenant_operation_lock(tenant.tenant_id, "deploy"):
+            await resource_service.check_tenant_can_deploy(db, tenant)
+            duplicate = await db.scalar(
+                select(DeployedService.id).where(
+                    DeployedService.tenant_id == tenant.id,
+                    DeployedService.service_name == req.service_name,
+                )
+            )
+            if duplicate:
+                raise HTTPException(status_code=409, detail="服务名称已存在")
+            service = DeployedService(
+                tenant_id=tenant.id,
+                model_id=model.id,
+                service_name=req.service_name,
+                engine_type=req.engine_type,
+                deploy_params=deploy_params,
+                status=ServiceStatus.PENDING,
+            )
+            db.add(service)
+            # 必须在锁内提交：未提交的 PENDING 行对其他连接不可见，
+            # 并发部署会绕过并发数上限与 GPU 账本（READ COMMITTED）造成超卖
+            await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="服务名称已存在") from exc
 
     await log_audit(
         db, tenant.id, "deploy",
@@ -147,7 +177,7 @@ async def deploy_model(
             tenant=tenant,
             service=service,
             model_path=model.model_path,
-            deploy_params=req.deploy_params,
+            deploy_params=deploy_params,
             engine_type=req.engine_type,
             custom_image=req.custom_image,
             custom_entrypoint=req.custom_entrypoint,
@@ -178,7 +208,6 @@ async def deploy_model(
         gpu_device_id=service.gpu_device_id,
         service_port=service.service_port,
         inference_endpoint=inference_endpoint,
-        api_key=tenant.api_key,
     )
 
 
@@ -199,12 +228,24 @@ async def list_services(
     )
     rows = result.all()
 
-    services = []
-    for service, model in rows:
-        status_value = service.status.value if hasattr(service.status, 'value') else str(service.status)
+    import asyncio
 
-        # 获取容器实时状态
-        container_info = await get_container_status(service)
+    semaphore = asyncio.Semaphore(8)
+
+    async def bounded_status(service):
+        async with semaphore:
+            try:
+                return await asyncio.wait_for(get_container_status(service), timeout=20)
+            except asyncio.TimeoutError:
+                return {"exists": None, "error": "状态查询超时"}
+
+    container_statuses = await asyncio.gather(
+        *(bounded_status(service) for service, _ in rows)
+    )
+
+    services = []
+    for (service, model), container_info in zip(rows, container_statuses):
+        status_value = service.status.value if hasattr(service.status, 'value') else str(service.status)
 
         inference_endpoint = None
         if service.status == ServiceStatus.RUNNING and service.service_port:
@@ -299,30 +340,47 @@ async def operate_service(
 
     action = req.action.lower()
 
+    if action not in {"start", "stop", "restart", "remove"}:
+        raise HTTPException(status_code=400, detail="不支持的操作")
+    if service.status in {ServiceStatus.PENDING, ServiceStatus.DEPLOYING}:
+        raise HTTPException(status_code=409, detail="服务正在部署，请稍后操作")
+
     try:
+        health_url = None
+        if service.service_port:
+            from app.services.engine_registry import get_engine_config, get_health_check_url
+            config = get_engine_config(service.engine_type)
+            host = service.node_ip or "127.0.0.1"
+            health_url = get_health_check_url(
+                service.engine_type, config, service.service_port
+            ).replace("127.0.0.1", host)
+
         if action == "stop":
+            if service.status not in {ServiceStatus.RUNNING, ServiceStatus.SLEEPING, ServiceStatus.ERROR}:
+                raise HTTPException(status_code=409, detail="当前状态不能停止")
             await stop_service(service)
-            service.status = ServiceStatus.STOPPED
             await log_audit(db, tenant.id, "service_stop", resource=service.service_name)
 
         elif action == "start":
-            await start_service(service)
-            service.status = ServiceStatus.RUNNING
+            if service.status not in {ServiceStatus.STOPPED, ServiceStatus.ERROR}:
+                raise HTTPException(status_code=409, detail="当前状态不能启动")
+            await start_service(service, health_url)
             await log_audit(db, tenant.id, "service_start", resource=service.service_name)
 
         elif action == "restart":
             await stop_service(service)
-            import asyncio
-            await asyncio.sleep(2)
-            await start_service(service)
-            service.status = ServiceStatus.RUNNING
+            await start_service(service, health_url)
             await log_audit(db, tenant.id, "service_restart", resource=service.service_name)
 
         elif action == "remove":
-            await remove_service(service)
-            service.status = ServiceStatus.STOPPED
-            await log_audit(db, tenant.id, "service_remove", resource=service.service_name)
-            return {"message": f"服务 {service.service_name} 已删除"}
+            removed = await remove_service(service)
+            if not removed:
+                raise RuntimeError("容器删除未确认，数据库记录已保留")
+            name = service.service_name
+            await db.delete(service)
+            await log_audit(db, tenant.id, "service_remove", resource=name)
+            await db.flush()
+            return {"message": f"服务 {name} 已删除"}
 
         else:
             raise HTTPException(

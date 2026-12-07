@@ -2,8 +2,10 @@
 Pydantic 请求/响应模型定义
 """
 
-from typing import Optional
-from pydantic import BaseModel, Field
+from typing import Literal, Optional
+from pydantic import BaseModel, Field, field_validator
+
+from app.core.paths import validate_container_name
 
 
 # ==================== 模型上传 ====================
@@ -61,33 +63,46 @@ class UploadStatusResponse(BaseModel):
 
 # ==================== 模型部署 ====================
 
+class DeployParams(BaseModel):
+    gpu_memory_utilization: float = Field(0.4, ge=0.1, le=0.95)
+    max_model_len: int = Field(4096, ge=256, le=1_048_576)
+    tensor_parallel_size: int = Field(1, ge=1, le=8)
+    dtype: Literal["auto", "float16", "bfloat16", "float32", "half"] = "auto"
+    memory_limit_gb: float = Field(16, ge=1, le=2048)
+    cpu_limit: float = Field(4.0, ge=0.5, le=128)
+
+
 class DeployRequest(BaseModel):
     """部署模型请求"""
-    model_id: int = Field(..., description="已上传的模型ID")
-    service_name: str = Field(..., description="服务名称", max_length=128)
-    engine_type: str = Field(
-        default="vllm",
-        description="推理引擎类型",
-        examples=["vllm", "tensorrt_llm", "lmdeploy", "sglang", "tgi", "ollama", "custom"],
-    )
+    model_id: int = Field(..., gt=0)
+    service_name: str = Field(..., min_length=2, max_length=128)
+    engine_type: Literal[
+        "vllm", "tensorrt_llm", "lmdeploy", "sglang", "tgi", "ollama", "custom"
+    ] = "vllm"
     custom_image: Optional[str] = Field(
         default=None, description="自定义引擎 Docker 镜像（engine_type=custom 时必填）",
     )
     custom_entrypoint: Optional[list[str]] = Field(
         default=None, description="自定义引擎启动命令",
     )
-    deploy_params: dict = Field(
-        default={},
-        description="部署参数",
-        examples=[{
-            "gpu_memory_utilization": 0.4,
-            "max_model_len": 4096,
-            "tensor_parallel_size": 1,
-            "dtype": "auto",
-            "memory_limit_gb": 16,
-            "cpu_limit": 4.0,
-        }],
-    )
+    deploy_params: DeployParams = Field(default_factory=DeployParams)
+
+    @field_validator("service_name")
+    @classmethod
+    def validate_service_name(cls, value: str) -> str:
+        try:
+            return validate_container_name(value)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("custom_entrypoint")
+    @classmethod
+    def validate_entrypoint(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        if value is None:
+            return None
+        if len(value) > 64 or any(not item or len(item) > 4096 for item in value):
+            raise ValueError("启动命令最多 64 项，每项 1-4096 字符")
+        return value
 
 
 class DeployResponse(BaseModel):
@@ -99,7 +114,6 @@ class DeployResponse(BaseModel):
     gpu_device_id: Optional[str] = None
     service_port: Optional[int] = None
     inference_endpoint: Optional[str] = None
-    api_key: Optional[str] = None
 
 
 # ==================== 服务管理 ====================
@@ -142,8 +156,12 @@ class CreateTenantResponse(BaseModel):
     tenant_id: str
     name: str
     api_key: str
-    access_token: str
     status: str
+
+
+class RotateApiKeyResponse(BaseModel):
+    tenant_id: str
+    api_key: str
 
 
 class UpdateTenantQuotaRequest(BaseModel):
@@ -159,7 +177,6 @@ class UpdateTenantQuotaRequest(BaseModel):
 class TenantInfoResponse(BaseModel):
     tenant_id: str
     name: str
-    api_key: Optional[str] = None
     status: str
     gpu_memory_util: float
     max_model_len: int

@@ -15,19 +15,25 @@ PyInstaller 打包配置 — GPU 算力托管平台
 
 import os
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 PROJECT_ROOT = os.path.abspath(SPECPATH)
 
 hiddenimports = (
     # uvicorn 运行时通过 importlib 动态加载的子模块
     collect_submodules("uvicorn")
-    # SQLAlchemy 异步 SQLite 方言（字符串动态导入）
+    # Alembic 及其数据库方言在迁移时动态导入，不能排除。
+    + [name for name in collect_submodules("alembic") if not name.startswith("alembic.testing")]
+    + collect_submodules("asyncpg")
+    # SQLAlchemy 异步 SQLite/PostgreSQL 方言（字符串动态导入）
     + [
         "aiosqlite",
+        "asyncpg",
         "sqlalchemy.dialects.sqlite",
         "sqlalchemy.dialects.sqlite.aiosqlite",
         "sqlalchemy.dialects.sqlite.pysqlite",
+        "sqlalchemy.dialects.postgresql",
+        "sqlalchemy.dialects.postgresql.asyncpg",
     ]
     # FastAPI 表单/分片上传支持（python-multipart 新旧包名）
     + ["python_multipart", "multipart"]
@@ -35,21 +41,29 @@ hiddenimports = (
     + collect_submodules("app")
 )
 
+# Alembic 自身的脚本模板等数据文件。
+datas = collect_data_files("alembic") + [
+    # 前端构建产物 -> 冻结后位于 _MEIPASS/web/dist
+    (os.path.join(PROJECT_ROOT, "web", "dist"), os.path.join("web", "dist")),
+    # 迁移资源随包收集，供应用统一 Alembic 引导通过 settings.project_root 读取。
+    (os.path.join(PROJECT_ROOT, "alembic.ini"), "."),
+    (os.path.join(PROJECT_ROOT, "alembic"), "alembic"),
+    # SQLite -> PostgreSQL 运维迁移脚本；启动引导本身不依赖它。
+    (os.path.join(PROJECT_ROOT, "scripts"), "scripts"),
+]
+
 a = Analysis(
     ["run.py"],
     pathex=[PROJECT_ROOT],
     binaries=[],
-    datas=[
-        # 前端构建产物 -> 冻结后位于 _MEIPASS/web/dist
-        (os.path.join(PROJECT_ROOT, "web", "dist"), os.path.join("web", "dist")),
-    ],
+    datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        # requirements 中声明但代码未引用的依赖，剔除以减小体积/规避原生 DLL 依赖
-        "alembic",
+        # requirements 中声明但代码未引用的依赖，剔除以减小体积/规避原生 DLL 依赖。
+        # 不得排除 alembic：数据库启动迁移需要它。
         "passlib",
         "slowapi",
         "magic",

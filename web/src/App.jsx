@@ -13,10 +13,11 @@ import ServicesPage from './pages/ServicesPage'
 import ResourcesPage from './pages/ResourcesPage'
 import InferencePage from './pages/InferencePage'
 import AdminPage from './pages/AdminPage'
+import { hasTenantSession, hasAdminSession } from './api/client'
 
 function RootRedirect() {
-  const token = localStorage.getItem('token')
-  const adminToken = localStorage.getItem('adminToken')
+  const token = hasTenantSession()
+  const adminToken = hasAdminSession()
   if (adminToken) return <Navigate to="/admin" replace />
   if (token) return <Navigate to="/dashboard" replace />
   return <Navigate to="/login" replace />

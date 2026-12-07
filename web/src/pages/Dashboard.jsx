@@ -6,7 +6,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
-  HardDrive, Cpu, Server, Activity, Upload, Rocket,
+  HardDrive, Cpu, Server, Upload, Rocket,
   MessageSquare, ArrowRight, Gauge
 } from 'lucide-react'
 import { Card, StatusBadge, Progress, PageLoader, EmptyState } from '../components/ui'
@@ -19,16 +19,21 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
+    let active = true
     Promise.all([
       resourceApi.overview().catch(() => null),
       deployApi.listServices().catch(() => ({ services: [] })),
       deployApi.listModels().catch(() => ({ models: [] })),
     ]).then(([r, s, m]) => {
+      if (!active) return
       setResource(r)
       setServices(s.services || [])
       setModels(m.models || [])
       setLoading(false)
     })
+    return () => {
+      active = false
+    }
   }, [])
 
   if (loading) return <PageLoader />

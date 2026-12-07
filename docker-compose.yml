@@ -1,68 +1,145 @@
-version: "3.8"
+# 单机开发/小规模部署。
+# 所有密钥、PostgreSQL/Redis 连接串均必须显式提供；示例值留空，复制 .env 后不能直接启动。
+# 即使 ENVIRONMENT=development，也不要把本文件暴露到公网；生产请设置 ENVIRONMENT=production，
+# 并改用 compose.control.yml 的受控入口和 PostgreSQL/Redis 持久化配置。
+
+x-app-command: &app-command
+  - /bin/sh
+  - -ec
+  - |
+    python -c '
+    import os, sys
+    from urllib.parse import urlsplit
+    if os.getenv("ENVIRONMENT") == "production":
+        pg = urlsplit(os.environ["DATABASE_URL"])
+        rd = urlsplit(os.environ["REDIS_URL"])
+        if pg.scheme != "postgresql+asyncpg" or not pg.password:
+            sys.exit("Production requires PostgreSQL DATABASE_URL with a password")
+        if rd.scheme not in ("redis", "rediss") or not rd.password:
+            sys.exit("Production requires REDIS_URL with a password")
+    '
+    exec python -m app.main
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: gpu-cloud-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gpu_cloud
+      POSTGRES_USER: gpu_cloud
+      # 原始密码（不要做 URL 编码）；DATABASE_URL 中使用编码后的密码。
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?请设置强随机 POSTGRES_PASSWORD}"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gpu_cloud -d gpu_cloud"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    container_name: gpu-cloud-redis
+    restart: unless-stopped
+    # $$ 由 Compose 转义为容器内 shell 的 $，密码从环境变量读取，避免出现在命令参数中。
+    command:
+      - sh
+      - -c
+      - 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"'
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?请设置强随机 REDIS_PASSWORD}"
+      # redis-cli 健康检查自动读取该变量，无需把密码放入健康检查命令。
+      REDISCLI_AUTH: "${REDIS_PASSWORD:?请设置强随机 REDIS_PASSWORD}"
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   gpu-cloud-platform:
     image: gpu-cloud-platform:latest
     container_name: gpu-cloud-platform
     build:
       context: .
       dockerfile: Dockerfile
+    command: *app-command
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     ports:
-      - "${APP_PORT:-8000}:8000"
+      # 默认仅本机回环；确需局域网访问时显式设置 APP_BIND_ADDRESS 为受控网卡地址。
+      - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8000}:8000"
     volumes:
-      # 持久化数据（SQLite 数据库 + 上传的模型文件）
+      # 应用数据、日志和模型；升级前必须备份。
       - ./data:/app/data
-      # 模型存储目录（与 STORAGE_ROOT 对应）
       - ${STORAGE_HOST:-./data/models}:/data/models
-      # 日志持久化
       - ./logs:/app/logs
-      # 挂载 Docker 套接字（用于管理推理容器）
+      # 管理推理容器需要 Docker socket；这等同于高权限，仅可用于可信租户。
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
-      # --- 基础服务配置 ---
-      - APP_HOST=0.0.0.0
-      - APP_PORT=8000
-      - APP_DEBUG=${APP_DEBUG:-false}
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-change-me-in-production}
+      ENVIRONMENT: "${ENVIRONMENT:-development}"
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8000"
+      APP_DEBUG: "${APP_DEBUG:-false}"
 
-      # --- 数据库 ---
-      - DATABASE_URL=${DATABASE_URL:-sqlite+aiosqlite:///./data/gpu_cloud.db}
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?请设置至少32字符的随机 JWT_SECRET_KEY}"
+      JWT_ALGORITHM: "${JWT_ALGORITHM:-HS256}"
+      JWT_EXPIRE_HOURS: "${JWT_EXPIRE_HOURS:-24}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:?请设置至少32字符的随机 ADMIN_TOKEN}"
+      CORS_ALLOW_ORIGINS: "${CORS_ALLOW_ORIGINS:-}"
+      RATE_LIMIT_FAIL_CLOSED: "${RATE_LIMIT_FAIL_CLOSED:-false}"
 
-      # --- 存储与日志 ---
-      - STORAGE_ROOT=/data/models
-      - LOG_DIR=./logs
+      # 必须是完整连接串；密码中的 URL 保留字必须先 percent-encode。
+      DATABASE_URL: "${DATABASE_URL:?请配置 DATABASE_URL（PostgreSQL 密码需 URL 编码）}"
+      REDIS_URL: "${REDIS_URL:?请配置 REDIS_URL（Redis 密码需 URL 编码）}"
 
-      # --- Docker 配置 ---
-      - DOCKER_SOCKET=unix:///var/run/docker.sock
-      # 国内镜像源前缀（留空则使用默认源）
-      - IMAGE_MIRROR_PREFIX=${IMAGE_MIRROR_PREFIX:-}
+      STORAGE_ROOT: "/data/models"
+      # Docker daemon 视角的宿主机绝对路径；使用 Docker 管理推理容器时应与 STORAGE_HOST 对应。
+      HOST_STORAGE_ROOT: "${HOST_STORAGE_ROOT:-}"
+      LOG_DIR: "./logs"
 
-      # --- 推理引擎镜像 ---
-      - VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:latest}
-      - TENSORRT_LLM_IMAGE=${TENSORRT_LLM_IMAGE:-nvcr.io/nvidia/tensorrt-llm:latest}
-      - LM_DEPLOY_IMAGE=${LM_DEPLOY_IMAGE:-openmmlab/lmdeploy:latest}
-      - SGLANG_IMAGE=${SGLANG_IMAGE:-lmsysorg/sglang:latest}
-      - TGI_IMAGE=${TGI_IMAGE:-ghcr.io/huggingface/text-generation-inference:latest}
-      - OLLAMA_IMAGE=${OLLAMA_IMAGE:-ollama/ollama:latest}
+      DOCKER_SOCKET: "unix:///var/run/docker.sock"
+      IMAGE_MIRROR_PREFIX: "${IMAGE_MIRROR_PREFIX:-}"
 
-      # --- GPU 资源配置 ---
-      - GPU_MEMORY_RESERVE_MB=${GPU_MEMORY_RESERVE_MB:-2048}
-      - MAX_TENANTS_PER_GPU=${MAX_TENANTS_PER_GPU:-2}
-      - DEFAULT_GPU_MEMORY_UTIL=${DEFAULT_GPU_MEMORY_UTIL:-0.4}
-      - DEFAULT_MAX_MODEL_LEN=${DEFAULT_MAX_MODEL_LEN:-4096}
+      NODE_ROLE: "${NODE_ROLE:-control}"
+      NODE_NAME: "${NODE_NAME:-}"
+      NODE_IP: "${NODE_IP:-}"
+      NODE_AGENT_PORT: "${NODE_AGENT_PORT:-8100}"
+      NODE_INFERENCE_BIND_IP: "${NODE_INFERENCE_BIND_IP:-127.0.0.1}"
+      NODE_HEALTH_CHECK_HOST: "${NODE_HEALTH_CHECK_HOST:-host.docker.internal}"
+      CONTROL_PLANE_URL: "${CONTROL_PLANE_URL:-http://gpu-cloud-platform:8000}"
+      INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:-}"
+      HEARTBEAT_INTERVAL: "${HEARTBEAT_INTERVAL:-10}"
 
-      # --- 配额与限流 ---
-      - DEFAULT_STORAGE_QUOTA_GB=${DEFAULT_STORAGE_QUOTA_GB:-50}
-      - DEFAULT_QPS_LIMIT=${DEFAULT_QPS_LIMIT:-10}
-      - GATEWAY_RATE_LIMIT=${GATEWAY_RATE_LIMIT:-100}
-      - IDLE_TIMEOUT_MINUTES=${IDLE_TIMEOUT_MINUTES:-30}
+      DEFAULT_ENGINE: "${DEFAULT_ENGINE:-vllm}"
+      CUSTOM_IMAGE: "${CUSTOM_IMAGE:-}"
+      VLLM_IMAGE: "${VLLM_IMAGE:-vllm/vllm-openai:v0.26.0}"
+      TENSORRT_LLM_IMAGE: "${TENSORRT_LLM_IMAGE:-nvcr.io/nvidia/tensorrt-llm:latest}"
+      LM_DEPLOY_IMAGE: "${LM_DEPLOY_IMAGE:-openmmlab/lmdeploy:latest}"
+      SGLANG_IMAGE: "${SGLANG_IMAGE:-lmsysorg/sglang:latest}"
+      TGI_IMAGE: "${TGI_IMAGE:-ghcr.io/huggingface/text-generation-inference:latest}"
+      OLLAMA_IMAGE: "${OLLAMA_IMAGE:-ollama/ollama:latest}"
 
-      # --- 日志 ---
-      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      GPU_MEMORY_RESERVE_MB: "${GPU_MEMORY_RESERVE_MB:-2048}"
+      MAX_TENANTS_PER_GPU: "${MAX_TENANTS_PER_GPU:-2}"
+      DEFAULT_GPU_MEMORY_UTIL: "${DEFAULT_GPU_MEMORY_UTIL:-0.4}"
+      DEFAULT_MAX_MODEL_LEN: "${DEFAULT_MAX_MODEL_LEN:-4096}"
+      DEFAULT_STORAGE_QUOTA_GB: "${DEFAULT_STORAGE_QUOTA_GB:-50}"
+      DEFAULT_QPS_LIMIT: "${DEFAULT_QPS_LIMIT:-10}"
 
-    # GPU 支持（需要 NVIDIA 驱动 + NVIDIA Container Toolkit）
-    # 若无需 GPU 功能，注释掉以下三行即可
+      GATEWAY_RATE_LIMIT: "${GATEWAY_RATE_LIMIT:-100}"
+      IDLE_TIMEOUT_MINUTES: "${IDLE_TIMEOUT_MINUTES:-30}"
+      TRUST_PROXY_HEADERS: "${TRUST_PROXY_HEADERS:-false}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      ALLOWED_MODEL_EXTENSIONS: "${ALLOWED_MODEL_EXTENSIONS:-[\".safetensors\",\".gguf\",\".bin\",\".pt\",\".pth\"]}"
+
+    # GPU 功能需要 NVIDIA 驱动、NVIDIA Container Toolkit 和可用的 nvidia runtime。
     deploy:
       resources:
         reservations:
@@ -71,3 +148,5 @@ services:
               count: all
               capabilities: [gpu]
     runtime: ${DOCKER_RUNTIME:-nvidia}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

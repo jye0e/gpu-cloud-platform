@@ -42,8 +42,20 @@ dist/
 # IDE
 .vscode/
 .idea/
+.trae/
+.playwright-cli/
 *.swp
 *.swo
+
+# 本地临时/个人资料（不入库）
+TODO.md
+cells.json
+_*.json
+_*.py
+表格*.json
+表格*.txt
+软件著作权申请资料/
+check_token.py
 
 # OS
 .DS_Store

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models import Tenant, TenantStatus
-from app.core.auth import generate_access_token
+from app.core.auth import generate_access_token, hash_token
 
 router = APIRouter(prefix="/api/auth", tags=["认证"])
 
@@ -37,7 +37,7 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(
-        select(Tenant).where(Tenant.api_key == req.api_key)
+        select(Tenant).where(Tenant.api_key_hash == hash_token(req.api_key))
     )
     tenant = result.scalar_one_or_none()
 
@@ -53,7 +53,7 @@ async def login(
             detail=f"租户账户状态异常: {tenant.status.value}，请联系管理员",
         )
 
-    access_token = generate_access_token(tenant.tenant_id, tenant.api_key)
+    access_token = generate_access_token(tenant)
 
     return LoginResponse(
         access_token=access_token,

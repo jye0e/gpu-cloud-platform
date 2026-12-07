@@ -1,13 +1,15 @@
 """
 数据库连接管理
-异步 SQLAlchemy 引擎 + Session 工厂
+异步 SQLAlchemy 引擎 + Session 工厂 + Alembic 迁移引导
 """
 
-import secrets
-import uuid
+import asyncio
+import sys
 from pathlib import Path
 
-from sqlalchemy import select
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -15,7 +17,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.config import settings
-from app.models import Base, Tenant, TenantStatus
+from app.models import Base
 
 
 def _ensure_db_dir():
@@ -45,37 +47,79 @@ async_session_factory = async_sessionmaker(
 )
 
 
-async def _seed_default_tenant():
-    """初始化默认租户（如果数据库为空）"""
-    async with async_session_factory() as session:
-        result = await session.execute(select(Tenant).limit(1))
-        existing = result.scalar_one_or_none()
+def _alembic_config() -> Config:
+    """构造指向项目内 alembic 目录的迁移配置"""
+    root = settings.project_root
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    return cfg
 
-        if existing is not None:
-            return  # 已有租户，不重复初始化
 
-        # 创建默认租户
-        tenant = Tenant(
-            tenant_id=f"tnt_{uuid.uuid4().hex[:16]}",
-            name="默认租户",
-            token_hash="",
-            api_key="sk_1683601c8ac505c56c7542df3443683d",
-            status=TenantStatus.ACTIVE,
-            gpu_memory_util=0.4,
-            max_model_len=4096,
-            storage_quota_gb=50,
-            qps_limit=10,
-        )
-        session.add(tenant)
-        await session.commit()
+def _run_alembic(command_name: str, revision: str = "head"):
+    cfg = _alembic_config()
+    if command_name == "upgrade":
+        command.upgrade(cfg, revision)
+    elif command_name == "stamp":
+        command.stamp(cfg, revision)
+    else:
+        raise ValueError(f"未知的 alembic 命令: {command_name}")
+
+
+def _detect_legacy_revision(tables: set[str], columns: dict[str, set[str]]) -> str:
+    """只为确实存在的旧 schema 补基线，不能直接 stamp head。"""
+    if not {"tenants", "tenant_models", "deployed_services"} <= tables:
+        raise RuntimeError("无法识别现有数据库结构，拒绝自动标记迁移版本")
+    if "nodes" in tables and "node_id" in columns.get("deployed_services", set()):
+        return "b64d30ee7a54"
+    return "80146c9534b7"
 
 
 async def init_db():
-    """初始化数据库（创建所有表 + 种子数据）"""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    # 种子数据
-    await _seed_default_tenant()
+    """控制面执行迁移；节点只检查连接，避免多节点并发修改共享 schema。"""
+    if settings.NODE_ROLE == "node":
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        return
+
+    if settings.DATABASE_URL.startswith("postgresql"):
+        async with engine.connect() as lock_conn:
+            transaction = await lock_conn.begin()
+            await lock_conn.execute(text("SELECT pg_advisory_xact_lock(824719364)"))
+            tables, stamped, columns = await lock_conn.run_sync(_migration_state)
+            await _migrate_detected_state(tables, stamped, columns)
+            await transaction.commit()
+    else:
+        async with engine.begin() as conn:
+            tables, stamped, columns = await conn.run_sync(_migration_state)
+        await _migrate_detected_state(tables, stamped, columns)
+
+
+async def _migrate_detected_state(tables, stamped, columns):
+    if stamped:
+        await asyncio.to_thread(_run_alembic, "upgrade")
+    elif tables:
+        baseline = _detect_legacy_revision(set(tables), columns)
+        await asyncio.to_thread(_run_alembic, "stamp", baseline)
+        await asyncio.to_thread(_run_alembic, "upgrade")
+    else:
+        await asyncio.to_thread(_run_alembic, "upgrade")
+
+
+
+def _migration_state(sync_conn) -> tuple[list[str], bool, dict[str, set[str]]]:
+    insp = inspect(sync_conn)
+    tables = insp.get_table_names()
+    columns = {
+        table: {column["name"] for column in insp.get_columns(table)}
+        for table in tables
+        if table in {"tenants", "tenant_models", "deployed_services"}
+    }
+    stamped = False
+    if "alembic_version" in tables:
+        stamped = bool(
+            sync_conn.execute(text("SELECT 1 FROM alembic_version LIMIT 1")).scalar()
+        )
+    return tables, stamped, columns
 
 
 async def get_db() -> AsyncSession:

@@ -9,7 +9,7 @@ import {
   LayoutDashboard, Upload, Rocket, Server, MessageSquare,
   HardDrive, LogOut, Cloud, Menu, X, Cpu, Copy
 } from 'lucide-react'
-import { resourceApi } from '../api/client'
+import { resourceApi, hasTenantSession, clearTenantSession } from '../api/client'
 import { toast, copyText } from '../components/ui'
 
 const navItems = [
@@ -26,18 +26,27 @@ export default function Layout() {
   const location = useLocation()
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [resourceData, setResourceData] = useState(null)
+  const token = hasTenantSession()
 
-  const token = localStorage.getItem('token')
+  useEffect(() => {
+    if (!token) return undefined
+    let cancelled = false
+    resourceApi.overview()
+      .then(data => {
+        if (!cancelled) setResourceData(data)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [location.pathname, token])
+
   if (!token) {
     return <Navigate to="/login" replace />
   }
 
-  useEffect(() => {
-    resourceApi.overview().then(setResourceData).catch(() => {})
-  }, [location.pathname])
-
   const handleLogout = () => {
-    localStorage.removeItem('token')
+    clearTenantSession()
     toast('已退出登录', 'info')
     navigate('/login')
   }

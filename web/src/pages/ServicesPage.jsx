@@ -6,11 +6,11 @@
  * - API 调用方法（代码示例、快速测试）
  */
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Server, Play, Square, RotateCw, Trash2, FileText,
   Cpu, Clock, AlertCircle, RefreshCw, Zap, Copy, Check,
-  Terminal, ExternalLink, Key
+  Terminal, Key
 } from 'lucide-react'
 import {
   Card, Button, StatusBadge, Modal, toast, PageLoader, EmptyState, copyText
@@ -26,60 +26,105 @@ export default function ServicesPage() {
   const [logsLoading, setLogsLoading] = useState(false)
   const [apiModal, setApiModal] = useState(null)
   const [copiedField, setCopiedField] = useState('')
+  const mountedRef = useRef(true)
+  const fetchingRef = useRef(null)
+  const operatingRef = useRef(false)
+  const logRequestRef = useRef(0)
+  const copyTimerRef = useRef(null)
 
-  const fetchServices = async () => {
-    try {
-      const data = await deployApi.listServices()
-      setServices(data.services || [])
-    } catch (err) {
-      toast('获取服务列表失败', 'error')
-    } finally {
-      setLoading(false)
-    }
-  }
+  const fetchServices = useCallback(async (showError = false) => {
+    if (fetchingRef.current) return fetchingRef.current
 
-  useEffect(() => {
-    fetchServices()
-    const timer = setInterval(fetchServices, 10000)
-    return () => clearInterval(timer)
+    const request = (async () => {
+      try {
+        const data = await deployApi.listServices()
+        if (mountedRef.current) setServices(data.services || [])
+      } catch (err) {
+        if (mountedRef.current && showError && err.status !== 401) {
+          toast(`获取服务列表失败: ${err.message}`, 'error')
+        }
+      } finally {
+        if (mountedRef.current) setLoading(false)
+        fetchingRef.current = null
+      }
+    })()
+
+    fetchingRef.current = request
+    return request
   }, [])
 
+  useEffect(() => {
+    mountedRef.current = true
+    let active = true
+    let timer = null
+
+    const poll = async (initial = false) => {
+      await fetchServices(initial)
+      if (active) timer = setTimeout(() => poll(false), 10000)
+    }
+    poll(true)
+
+    return () => {
+      active = false
+      mountedRef.current = false
+      if (timer) clearTimeout(timer)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      logRequestRef.current += 1
+    }
+  }, [fetchServices])
+
   const handleOperate = async (serviceId, action) => {
-    setOperating(serviceId)
+    if (operatingRef.current) return
+    operatingRef.current = true
+    setOperating(`${serviceId}:${action}`)
     try {
       await deployApi.operate({ service_id: serviceId, action })
       const actionMap = { start: '启动', stop: '停止', restart: '重启', remove: '删除' }
       toast(`服务${actionMap[action]}成功`, 'success')
-      fetchServices()
+      await fetchServices(false)
     } catch (err) {
       toast(`操作失败: ${err.message}`, 'error')
     } finally {
-      setOperating(null)
+      operatingRef.current = false
+      if (mountedRef.current) setOperating(null)
     }
   }
 
+  const closeLogs = () => {
+    logRequestRef.current += 1
+    setLogModal(null)
+    setLogsLoading(false)
+  }
+
   const handleViewLogs = async (serviceId, serviceName) => {
+    const requestId = ++logRequestRef.current
     setLogModal({ id: serviceId, name: serviceName })
     setLogsLoading(true)
     setLogs('')
     try {
       const data = await deployApi.getLogs(serviceId, 200)
-      setLogs(data.logs || '无日志')
+      if (mountedRef.current && requestId === logRequestRef.current) {
+        setLogs(data.logs || '无日志')
+      }
     } catch (err) {
-      setLogs(`获取日志失败: ${err.message}`)
+      if (mountedRef.current && requestId === logRequestRef.current) {
+        setLogs(`获取日志失败: ${err.message}`)
+      }
     } finally {
-      setLogsLoading(false)
+      if (mountedRef.current && requestId === logRequestRef.current) {
+        setLogsLoading(false)
+      }
     }
-  }
-
-  const handleViewApi = (service) => {
-    setApiModal(service)
   }
 
   const copyToClipboard = (text, field) => {
     copyText(text).then(() => {
+      if (!mountedRef.current) return
       setCopiedField(field)
-      setTimeout(() => setCopiedField(''), 1500)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) setCopiedField('')
+      }, 1500)
     }).catch(() => {
       toast('复制失败，请手动复制', 'error')
     })
@@ -104,7 +149,7 @@ export default function ServicesPage() {
           <h2 className="text-lg font-semibold text-slate-100 mb-1">服务管理</h2>
           <p className="text-sm text-slate-400">管理已部署的推理服务</p>
         </div>
-        <Button variant="outline" size="sm" onClick={fetchServices}>
+        <Button variant="outline" size="sm" onClick={() => fetchServices(true)}>
           <RefreshCw className="w-3.5 h-3.5" /> 刷新
         </Button>
       </div>
@@ -199,7 +244,7 @@ export default function ServicesPage() {
                       variant="outline"
                       size="sm"
                       onClick={() => handleOperate(s.service_id, 'stop')}
-                      disabled={operating === s.service_id}
+                      disabled={Boolean(operating)}
                     >
                       <Square className="w-3.5 h-3.5" /> 停止
                     </Button>
@@ -209,7 +254,7 @@ export default function ServicesPage() {
                       variant="success"
                       size="sm"
                       onClick={() => handleOperate(s.service_id, 'start')}
-                      disabled={operating === s.service_id}
+                      disabled={Boolean(operating)}
                     >
                       <Play className="w-3.5 h-3.5" /> 启动
                     </Button>
@@ -219,7 +264,7 @@ export default function ServicesPage() {
                       variant="ghost"
                       size="sm"
                       onClick={() => handleOperate(s.service_id, 'restart')}
-                      disabled={operating === s.service_id}
+                      disabled={Boolean(operating)}
                     >
                       <RotateCw className="w-3.5 h-3.5" />
                     </Button>
@@ -239,7 +284,7 @@ export default function ServicesPage() {
                         handleOperate(s.service_id, 'remove')
                       }
                     }}
-                    disabled={operating === s.service_id}
+                    disabled={Boolean(operating)}
                     className="text-red-400 hover:bg-red-900/30"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -254,7 +299,7 @@ export default function ServicesPage() {
       {/* 日志弹窗 */}
       <Modal
         open={!!logModal}
-        onClose={() => setLogModal(null)}
+        onClose={closeLogs}
         title={`服务日志 - ${logModal?.name || ''}`}
         size="xl"
       >
@@ -318,7 +363,7 @@ export default function ServicesPage() {
                 <pre className="bg-slate-950 rounded-lg p-3 text-xs text-slate-300 font-mono overflow-x-auto max-h-48">
 {`curl -X POST ${getApiBaseUrl(apiModal)}/chat/completions \\
   -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer <API_KEY>" \\
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \\
   -d '{
     "model": "${apiModal.model_name}",
     "messages": [{"role": "user", "content": "你好"}],
@@ -326,7 +371,7 @@ export default function ServicesPage() {
   }'`}
                 </pre>
                 <button
-                  onClick={() => copyToClipboard(`curl -X POST ${getApiBaseUrl(apiModal)}/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer <API_KEY>" -d '{"model": "${apiModal.model_name}", "messages": [{"role": "user", "content": "你好"}], "max_tokens": 256}'`, 'curl')}
+                  onClick={() => copyToClipboard(`curl -X POST ${getApiBaseUrl(apiModal)}/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer <ACCESS_TOKEN>" -d '{"model": "${apiModal.model_name}", "messages": [{"role": "user", "content": "你好"}], "max_tokens": 256}'`, 'curl')}
                   className="absolute top-2 right-2 p-1.5 rounded hover:bg-slate-700 text-slate-500 hover:text-slate-300 transition-colors"
                 >
                   {copiedField === 'curl' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
@@ -344,7 +389,7 @@ export default function ServicesPage() {
 url = "${getApiBaseUrl(apiModal)}/chat/completions"
 headers = {
     "Content-Type": "application/json",
-    "Authorization": "Bearer <API_KEY>"
+    "Authorization": "Bearer <ACCESS_TOKEN>"
 }
 data = {
     "model": "${apiModal.model_name}",
@@ -366,7 +411,7 @@ with requests.post(url, headers=headers, json=data, stream=True) as resp:
             print(chunk.decode())`}
                 </pre>
                 <button
-                  onClick={() => copyToClipboard('import requests\n\nurl = "' + getApiBaseUrl(apiModal) + '/chat/completions"\nheaders = {\n    "Content-Type": "application/json",\n    "Authorization": "Bearer <API_KEY>"\n}\ndata = {\n    "model": "' + apiModal.model_name + '",\n    "messages": [{"role": "user", "content": "你好"}],\n    "max_tokens": 256\n}\n\nresp = requests.post(url, headers=headers, json=data)\nprint(resp.json())', 'python')}
+                  onClick={() => copyToClipboard('import requests\n\nurl = "' + getApiBaseUrl(apiModal) + '/chat/completions"\nheaders = {\n    "Content-Type": "application/json",\n    "Authorization": "Bearer <ACCESS_TOKEN>"\n}\ndata = {\n    "model": "' + apiModal.model_name + '",\n    "messages": [{"role": "user", "content": "你好"}],\n    "max_tokens": 256\n}\n\nresp = requests.post(url, headers=headers, json=data)\nprint(resp.json())', 'python')}
                   className="absolute top-2 right-2 p-1.5 rounded hover:bg-slate-700 text-slate-500 hover:text-slate-300 transition-colors"
                 >
                   {copiedField === 'python' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
@@ -379,7 +424,7 @@ with requests.post(url, headers=headers, json=data, stream=True) as resp:
               <p className="font-medium text-slate-300">📝 调用说明</p>
               <ul className="space-y-1 list-disc list-inside">
                 <li><code className="text-slate-300">model</code> 字段已自动填入模型名 <code className="text-emerald-400">{apiModal.model_name}</code>，也可填任意值，平台会自动映射</li>
-                <li>请求头需携带 <code className="text-slate-300">Authorization: Bearer &lt;API_KEY&gt;</code></li>
+                <li>请求头需携带登录后获取的短期 JWT：<code className="text-slate-300">Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code></li>
                 <li>流式请求添加 <code className="text-slate-300">"stream": true</code>，响应为 SSE 格式</li>
               </ul>
             </div>

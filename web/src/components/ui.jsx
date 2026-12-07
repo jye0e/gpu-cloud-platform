@@ -2,7 +2,7 @@
  * 通用 UI 组件
  */
 
-import { Loader2, X, AlertCircle, CheckCircle } from 'lucide-react'
+import { Loader2, X } from 'lucide-react'
 
 // 按钮组件
 export function Button({ children, variant = 'primary', size = 'md', loading, disabled, className = '', ...props }) {
@@ -59,6 +59,10 @@ export function StatusBadge({ status }) {
     completed: { label: '已完成', color: 'bg-emerald-900/30 text-emerald-400 border-emerald-800', dot: 'bg-emerald-500' },
     failed: { label: '失败', color: 'bg-red-900/30 text-red-400 border-red-800', dot: 'bg-red-500' },
     cancelled: { label: '已取消', color: 'bg-slate-700 text-slate-400 border-slate-700', dot: 'bg-slate-400' },
+    // 节点状态
+    online: { label: '在线', color: 'bg-emerald-900/30 text-emerald-400 border-emerald-800', dot: 'bg-emerald-500' },
+    unreachable: { label: '心跳超时', color: 'bg-amber-900/30 text-amber-400 border-amber-800', dot: 'bg-amber-500' },
+    offline: { label: '已下线', color: 'bg-slate-700 text-slate-400 border-slate-700', dot: 'bg-slate-400' },
   }
   const cfg = map[status] || { label: status, color: 'bg-slate-700 text-slate-300 border-slate-700', dot: 'bg-slate-400' }
   return (
@@ -139,7 +143,8 @@ export function copyText(text) {
       ta.select()
       const ok = document.execCommand('copy')
       document.body.removeChild(ta)
-      ok ? resolve() : reject(new Error('copy failed'))
+      if (ok) resolve()
+      else reject(new Error('copy failed'))
     } catch (e) {
       reject(e)
     }
@@ -195,12 +200,6 @@ export function toast(message, type = 'info') {
     error: 'bg-red-900/50 border-red-700 text-red-300',
     info: 'bg-blue-900/50 border-blue-700 text-blue-300',
     warning: 'bg-amber-900/50 border-amber-700 text-amber-300',
-  }
-  const icons = {
-    success: <CheckCircle className="w-5 h-5 text-emerald-400" />,
-    error: <AlertCircle className="w-5 h-5 text-red-400" />,
-    info: <AlertCircle className="w-5 h-5 text-blue-400" />,
-    warning: <AlertCircle className="w-5 h-5 text-amber-400" />,
   }
   el.className = `flex items-center gap-2.5 px-4 py-3 rounded-xl border shadow-lg ${colors[type]} animate-[slideIn_0.3s_ease]`
   el.innerHTML = `<span>${message}</span>`

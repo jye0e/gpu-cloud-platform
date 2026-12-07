@@ -5,11 +5,11 @@
  * - 一键部署
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   Rocket, FileText, Cpu, Settings, Loader2, CheckCircle,
-  ArrowRight, Zap, Server
+  ArrowRight, Zap, Server, Trash2, AlertCircle
 } from 'lucide-react'
 import {
   Card, Button, Select, Input, toast, PageLoader, EmptyState
@@ -21,7 +21,12 @@ export default function DeployPage() {
   const [engines, setEngines] = useState([])
   const [loading, setLoading] = useState(true)
   const [deploying, setDeploying] = useState(false)
+  const [deletingModelId, setDeletingModelId] = useState(null)
+  const [deleteError, setDeleteError] = useState('')
   const [memUtilLimit, setMemUtilLimit] = useState(0.9)
+  const mountedRef = useRef(true)
+  const deployingRef = useRef(false)
+  const deletingRef = useRef(false)
 
   // 表单
   const [modelId, setModelId] = useState('')
@@ -53,11 +58,14 @@ export default function DeployPage() {
   }
 
   useEffect(() => {
+    mountedRef.current = true
+    let active = true
     Promise.all([
       deployApi.listModels().then(data => ({ models: data.models || [] })),
       deployApi.listEngines().then(data => ({ engines: data.engines || [] })),
       resourceApi.overview().then(data => ({ resource: data })).catch(() => ({ resource: null })),
     ]).then(([modelsData, enginesData, resourceData]) => {
+      if (!active || !mountedRef.current) return
       setModels(modelsData.models)
       setEngines(enginesData.engines)
       const limit = parseFloat(resourceData.resource?.gpu_config?.gpu_memory_util_limit)
@@ -66,10 +74,17 @@ export default function DeployPage() {
         setParams(p => ({ ...p, gpu_memory_utilization: Math.min(p.gpu_memory_utilization, limit) }))
       }
       setLoading(false)
-    }).catch(() => setLoading(false))
+    }).catch(() => {
+      if (active && mountedRef.current) setLoading(false)
+    })
+    return () => {
+      active = false
+      mountedRef.current = false
+    }
   }, [])
 
   const handleDeploy = async () => {
+    if (deployingRef.current) return
     if (!modelId) {
       toast('请选择模型', 'warning')
       return
@@ -83,6 +98,7 @@ export default function DeployPage() {
       return
     }
 
+    deployingRef.current = true
     setDeploying(true)
     setResult(null)
 
@@ -100,12 +116,43 @@ export default function DeployPage() {
         }
       }
       const resp = await deployApi.deploy(body)
+      if (!mountedRef.current) return
       setResult(resp)
       toast('部署成功！', 'success')
     } catch (err) {
-      toast(`部署失败: ${err.message}`, 'error')
+      if (mountedRef.current) toast(`部署失败: ${err.message}`, 'error')
     } finally {
-      setDeploying(false)
+      deployingRef.current = false
+      if (mountedRef.current) setDeploying(false)
+    }
+  }
+
+  const handleDeleteModel = async (model, event) => {
+    event.stopPropagation()
+    if (deletingRef.current || deployingRef.current) return
+    if (!window.confirm(
+      `确定删除模型 ${model.model_name}？\n将删除模型记录及其文件，此操作不可恢复；有服务引用（含已停止/异常）时无法删除。`
+    )) return
+
+    deletingRef.current = true
+    setDeletingModelId(model.model_id)
+    setDeleteError('')
+    try {
+      await deployApi.deleteModel(model.model_id)
+      if (!mountedRef.current) return
+      setModels(prev => prev.filter(m => m.model_id !== model.model_id))
+      if (String(model.model_id) === modelId) setModelId('')
+      toast('模型已删除', 'success')
+    } catch (err) {
+      if (!mountedRef.current || err.status === 401) return
+      const message = err.status === 409
+        ? `无法删除：${err.message}`
+        : `删除失败：${err.message}`
+      setDeleteError(message)
+      toast(message, 'error')
+    } finally {
+      deletingRef.current = false
+      if (mountedRef.current) setDeletingModelId(null)
     }
   }
 
@@ -157,6 +204,12 @@ export default function DeployPage() {
           {/* 左侧：模型列表 */}
           <div className="lg:col-span-1 space-y-3">
             <h3 className="text-sm font-semibold text-slate-200 mb-3">已上传模型</h3>
+            {deleteError && (
+              <div className="mb-3 flex items-start gap-2 rounded-lg border border-red-800 bg-red-900/30 px-3 py-2 text-xs text-red-300">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>{deleteError}</span>
+              </div>
+            )}
             {models.map(m => (
               <Card
                 key={m.model_id}
@@ -175,9 +228,23 @@ export default function DeployPage() {
                       <span className="text-xs text-slate-500">{(m.file_size_bytes / (1024 ** 3)).toFixed(2)} GB</span>
                     </div>
                   </div>
-                  {modelId === String(m.model_id) && (
-                    <CheckCircle className="w-4.5 h-4.5 text-slate-400" style={{ width: 18, height: 18 }} />
-                  )}
+                  <div className="flex shrink-0 flex-col items-center gap-1">
+                    {modelId === String(m.model_id) && (
+                      <CheckCircle className="w-4.5 h-4.5 text-slate-400" style={{ width: 18, height: 18 }} />
+                    )}
+                    <button
+                      type="button"
+                      onClick={(event) => handleDeleteModel(m, event)}
+                      disabled={Boolean(deletingModelId) || deploying}
+                      className="rounded p-1 text-slate-500 transition-colors hover:bg-slate-700 hover:text-red-400 disabled:opacity-50"
+                      title="删除模型"
+                      aria-label={`删除模型 ${m.model_name}`}
+                    >
+                      {deletingModelId === m.model_id
+                        ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        : <Trash2 className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
                 </div>
               </Card>
             ))}
@@ -361,10 +428,7 @@ export default function DeployPage() {
                       <span className="text-slate-400">推理端点</span>
                       <span className="text-slate-200 font-mono text-xs">{result.inference_endpoint}</span>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">API Key</span>
-                      <span className="text-slate-200 font-mono text-xs">{result.api_key?.slice(0, 12)}...</span>
-                    </div>
+
                   </div>
                   <div className="flex gap-3 mt-4">
                     <Link to="/services" className="flex-1">

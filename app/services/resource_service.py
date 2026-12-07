@@ -6,6 +6,7 @@
 - QPS 限流
 """
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -14,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.logging import logger
-from app.models import DeployedService, ServiceStatus, Tenant
+from app.models import DeployedService, Node, NodeStatus, ServiceStatus, Tenant
 from app.services.docker_service import (
     get_gpu_info,
     stop_service,
@@ -29,7 +30,7 @@ async def get_tenant_resource_usage(tenant: Tenant) -> dict:
     storage_bytes = await get_tenant_storage_usage(tenant.tenant_id)
 
     # 计算租户可用 GPU 显存总量（未分配设备则统计全部 GPU）
-    gpu_info = get_gpu_info()
+    gpu_info = await asyncio.to_thread(get_gpu_info)
     assigned_ids = [
         x.strip() for x in (tenant.gpu_device_ids or "").split(",") if x.strip()
     ]
@@ -61,10 +62,57 @@ async def get_tenant_resource_usage(tenant: Tenant) -> dict:
 
 
 async def get_gpu_resource_overview() -> dict:
-    """获取整机 GPU 资源概况"""
-    gpu_info = get_gpu_info()
+    """获取 GPU 资源概况：集群模式聚合各节点心跳快照，单机模式读本机"""
+    from app.services import node_service
+
+    cluster_nodes: list[Node] = []
+    try:
+        from app.database import async_session_factory
+        async with async_session_factory() as db:
+            if await node_service.cluster_mode_enabled(db):
+                result = await db.execute(select(Node).order_by(Node.id))
+                cluster_nodes = list(result.scalars().all())
+    except Exception as e:
+        logger.warning(f"读取节点 GPU 快照失败，回退本机模式: {e}")
+
+    if cluster_nodes:
+        gpus = []
+        for node in cluster_nodes:
+            for gpu_id, info in (node.gpu_json or {}).items():
+                available = info["free_mb"] - settings.GPU_MEMORY_RESERVE_MB
+                gpus.append({
+                    "node": node.name,
+                    "node_status": node.status.value if hasattr(node.status, "value") else str(node.status),
+                    "gpu_id": gpu_id,
+                    "name": info["name"],
+                    "total_mb": info["total_mb"],
+                    "used_mb": info["used_mb"],
+                    "free_mb": info["free_mb"],
+                    "available_mb": max(available, 0),
+                    "usage_percent": round(info["used_mb"] / info["total_mb"] * 100, 1)
+                    if info["total_mb"] else 0,
+                })
+        return {
+            "mode": "cluster",
+            "total_gpus": len(gpus),
+            "nodes": [
+                {
+                    "name": n.name,
+                    "ip": n.ip,
+                    "status": n.status.value if hasattr(n.status, "value") else str(n.status),
+                    "last_heartbeat": n.last_heartbeat.isoformat() if n.last_heartbeat else None,
+                    "gpu_count": len(n.gpu_json or {}),
+                }
+                for n in cluster_nodes
+            ],
+            "gpus": gpus,
+            "reserved_mb": settings.GPU_MEMORY_RESERVE_MB,
+        }
+
+    gpu_info = await asyncio.to_thread(get_gpu_info)
 
     overview = {
+        "mode": "standalone",
         "total_gpus": len(gpu_info),
         "gpus": [],
         "reserved_mb": settings.GPU_MEMORY_RESERVE_MB,
@@ -133,14 +181,22 @@ async def sleep_idle_services(db: AsyncSession):
             )
 
 
+_last_activity_update: dict[int, float] = {}
+
+
 async def update_service_activity(db: AsyncSession, service_id: int):
-    """更新服务活跃时间（每次推理调用时触发）"""
+    import time
+
+    now = time.monotonic()
+    if now - _last_activity_update.get(service_id, 0) < 60:
+        return
+    _last_activity_update[service_id] = now
     await db.execute(
         update(DeployedService)
         .where(DeployedService.id == service_id)
         .values(last_active_at=datetime.now(timezone.utc))
     )
-    await db.flush()
+    await db.commit()
 
 
 async def check_tenant_can_deploy(

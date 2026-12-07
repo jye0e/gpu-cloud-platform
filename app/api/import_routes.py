@@ -41,6 +41,7 @@ async def create_import(
 ):
     try:
         task = await import_service.start_import(
+            db=db,
             tenant=tenant,
             repo_id=req.repo_id,
             source=req.source,
@@ -48,21 +49,19 @@ async def create_import(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    await log_audit(
-        db, tenant.id, "import_start",
-        resource=req.repo_id,
-        detail={"task_id": task.task_id, "source": req.source},
-    )
-
-    return task.to_dict()
+    return import_service._task_dict(task)
 
 
 @router.get(
     "/tasks",
     summary="查询导入任务列表",
 )
-async def list_imports(tenant: Tenant = Depends(get_current_tenant)):
-    return {"tasks": import_service.list_tasks(tenant), "total": len(import_service.list_tasks(tenant))}
+async def list_imports(
+    tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
+):
+    tasks = await import_service.list_task_dicts(db, tenant)
+    return {"tasks": tasks, "total": len(tasks)}
 
 
 @router.get(
@@ -72,11 +71,12 @@ async def list_imports(tenant: Tenant = Depends(get_current_tenant)):
 async def get_import_status(
     task_id: str,
     tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
 ):
-    task = import_service.get_task(task_id, tenant)
+    task = await import_service.get_task_dict(db, task_id, tenant)
     if task is None:
         raise HTTPException(status_code=404, detail="导入任务不存在")
-    return task.to_dict()
+    return task
 
 
 @router.post(
@@ -90,9 +90,12 @@ async def cancel_import(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        task = import_service.request_cancel(task_id, tenant)
+        task = await import_service.request_cancel(db, task_id, tenant)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    await log_audit(db, tenant.id, "import_cancel", resource=task.repo_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="导入任务不存在")
+
+    await log_audit(db, tenant.id, "import_cancel", resource=task["repo_id"])
     return {"task_id": task_id, "message": "取消请求已发送"}

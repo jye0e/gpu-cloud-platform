@@ -1,0 +1,109 @@
+# 计算节点：在每台 GPU 机器上执行。
+# 1) 安装 NVIDIA 驱动、Docker、NVIDIA Container Toolkit，并导入平台镜像。
+# 2) 按控制面相同语义挂载模型 NFS：STORAGE_HOST 为宿主机路径，容器内固定挂到 /data/models。
+# 3) .env 至少配置：NODE_NAME、NODE_IP、NODE_AGENT_BIND_ADDRESS、CONTROL_PLANE_URL、
+#    JWT_SECRET_KEY、ADMIN_TOKEN、INTERNAL_API_TOKEN、DATABASE_URL、REDIS_URL。
+#    节点的 DATABASE_URL/REDIS_URL 指向控制面内网地址，而不是 postgres/redis 容器名。
+# 4) docker compose -f compose.node.yml --env-file .env up -d
+#
+# 除节点内部 API 外不发布 PostgreSQL、Redis 或应用其他端口。
+# NODE_AGENT_BIND_ADDRESS 必须是控制面可达的本机受控内网地址；跨机部署不能用回环。
+
+x-app-command: &app-command
+  - /bin/sh
+  - -ec
+  - |
+    python -c '
+    import os, sys
+    from urllib.parse import urlsplit
+    pg = urlsplit(os.environ["DATABASE_URL"])
+    rd = urlsplit(os.environ["REDIS_URL"])
+    if pg.scheme != "postgresql+asyncpg" or not pg.password:
+        sys.exit("Production requires PostgreSQL DATABASE_URL with a password")
+    if rd.scheme not in ("redis", "rediss") or not rd.password:
+        sys.exit("Production requires REDIS_URL with a password")
+    '
+    exec python -m app.main
+
+services:
+  gpu-cloud-node:
+    image: gpu-cloud-platform:latest
+    container_name: gpu-cloud-node
+    command: *app-command
+    restart: unless-stopped
+    ports:
+      - target: 8000
+        published: "${NODE_AGENT_PORT:-8100}"
+        host_ip: "${NODE_AGENT_BIND_ADDRESS:?请配置 NODE_AGENT_BIND_ADDRESS 为节点内网网卡地址}"
+        protocol: tcp
+    volumes:
+      # 与控制面保持相同的 NFS 目录结构和模型路径语义。
+      - ${STORAGE_HOST:-/mnt/nfs/models}:/data/models
+      - ./logs:/app/logs
+      # 管理本机推理容器；该 socket 是高权限边界，仅允许可信租户。
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      ENVIRONMENT: "production"
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8000"
+      APP_DEBUG: "false"
+
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?节点必须配置与控制面一致的强随机 JWT_SECRET_KEY}"
+      JWT_ALGORITHM: "${JWT_ALGORITHM:-HS256}"
+      JWT_EXPIRE_HOURS: "${JWT_EXPIRE_HOURS:-24}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:?节点必须配置至少32字符的 ADMIN_TOKEN（生产校验对所有角色生效）}"
+      CORS_ALLOW_ORIGINS: "${CORS_ALLOW_ORIGINS:-}"
+      RATE_LIMIT_FAIL_CLOSED: "${RATE_LIMIT_FAIL_CLOSED:-false}"
+
+      DATABASE_URL: "${DATABASE_URL:?请配置指向控制面 PostgreSQL 的 DATABASE_URL（密码需 URL 编码）}"
+      REDIS_URL: "${REDIS_URL:?请配置指向控制面 Redis 的 REDIS_URL（密码需 URL 编码）}"
+
+      STORAGE_ROOT: "/data/models"
+      HOST_STORAGE_ROOT: "${HOST_STORAGE_ROOT:-/mnt/nfs/models}"
+      LOG_DIR: "./logs"
+      DOCKER_SOCKET: "unix:///var/run/docker.sock"
+      IMAGE_MIRROR_PREFIX: "${IMAGE_MIRROR_PREFIX:-}"
+
+      NODE_ROLE: "node"
+      NODE_NAME: "${NODE_NAME:?请配置 NODE_NAME}"
+      NODE_IP: "${NODE_IP:?请配置 NODE_IP（控制面可达的本机 IP）}"
+      NODE_AGENT_PORT: "${NODE_AGENT_PORT:-8100}"
+      NODE_INFERENCE_BIND_IP: "${NODE_INFERENCE_BIND_IP:?请配置 NODE_INFERENCE_BIND_IP 为节点内网 IP}"
+      NODE_HEALTH_CHECK_HOST: "${NODE_HEALTH_CHECK_HOST:?请配置 NODE_HEALTH_CHECK_HOST（通常与 NODE_INFERENCE_BIND_IP 相同）}"
+      CONTROL_PLANE_URL: "${CONTROL_PLANE_URL:?请配置 CONTROL_PLANE_URL（如 https://gpu.example.com）}"
+      INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:?节点必须配置至少32字符且与控制面一致的 INTERNAL_API_TOKEN}"
+      HEARTBEAT_INTERVAL: "${HEARTBEAT_INTERVAL:-10}"
+
+      DEFAULT_ENGINE: "${DEFAULT_ENGINE:-vllm}"
+      CUSTOM_IMAGE: "${CUSTOM_IMAGE:-}"
+      VLLM_IMAGE: "${VLLM_IMAGE:-vllm/vllm-openai:v0.26.0}"
+      TENSORRT_LLM_IMAGE: "${TENSORRT_LLM_IMAGE:-nvcr.io/nvidia/tensorrt-llm:latest}"
+      LM_DEPLOY_IMAGE: "${LM_DEPLOY_IMAGE:-openmmlab/lmdeploy:latest}"
+      SGLANG_IMAGE: "${SGLANG_IMAGE:-lmsysorg/sglang:latest}"
+      TGI_IMAGE: "${TGI_IMAGE:-ghcr.io/huggingface/text-generation-inference:latest}"
+      OLLAMA_IMAGE: "${OLLAMA_IMAGE:-ollama/ollama:latest}"
+
+      GPU_MEMORY_RESERVE_MB: "${GPU_MEMORY_RESERVE_MB:-2048}"
+      MAX_TENANTS_PER_GPU: "${MAX_TENANTS_PER_GPU:-2}"
+      DEFAULT_GPU_MEMORY_UTIL: "${DEFAULT_GPU_MEMORY_UTIL:-0.4}"
+      DEFAULT_MAX_MODEL_LEN: "${DEFAULT_MAX_MODEL_LEN:-4096}"
+      DEFAULT_STORAGE_QUOTA_GB: "${DEFAULT_STORAGE_QUOTA_GB:-50}"
+      DEFAULT_QPS_LIMIT: "${DEFAULT_QPS_LIMIT:-10}"
+
+      GATEWAY_RATE_LIMIT: "${GATEWAY_RATE_LIMIT:-100}"
+      IDLE_TIMEOUT_MINUTES: "${IDLE_TIMEOUT_MINUTES:-30}"
+      # 节点内部 API 直接监听受控内网地址，不信任客户端转发的 IP 头。
+      TRUST_PROXY_HEADERS: "false"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      ALLOWED_MODEL_EXTENSIONS: "${ALLOWED_MODEL_EXTENSIONS:-[\".safetensors\",\".gguf\",\".bin\",\".pt\",\".pth\"]}"
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    runtime: ${DOCKER_RUNTIME:-nvidia}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

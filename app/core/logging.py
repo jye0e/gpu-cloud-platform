@@ -3,10 +3,23 @@
 基于 loguru，支持文件轮转、结构化日志
 """
 
+import contextvars
 import sys
 from loguru import logger
 
 from app.config import settings
+
+_request_ip: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "request_ip", default=None
+)
+
+
+def set_request_ip(ip: str | None):
+    return _request_ip.set(ip)
+
+
+def reset_request_ip(token) -> None:
+    _request_ip.reset(token)
 
 
 def setup_logging():
@@ -73,7 +86,7 @@ async def log_audit(
         action=action,
         resource=resource,
         detail=detail or {},
-        ip_address=ip_address,
+        ip_address=ip_address or _request_ip.get(),
         status_code=status_code,
     )
     db.add(log_entry)

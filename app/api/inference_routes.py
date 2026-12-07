@@ -10,6 +10,7 @@
   (流式) POST /api/tenant/inference/{service_name}/v1/chat/completions (stream=true)
 """
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +22,9 @@ from app.models import Tenant
 from app.services.inference_service import (
     find_service_for_inference,
     proxy_inference,
+    validate_inference_path,
+    MAX_INFERENCE_BODY,
+    ServiceNotReadyError,
 )
 
 router = APIRouter(prefix="/api/tenant/inference", tags=["租户-推理调用"])
@@ -54,26 +58,39 @@ async def inference_proxy(
         service = await find_service_for_inference(
             db=db, tenant=tenant, service_name=service_name
         )
+    except ServiceNotReadyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    # 2. 读取请求体
-    body = await request.body()
+    try:
+        inference_path = validate_inference_path(f"/v1/{path}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # 3. 代理请求（自动路由流式/非流式）
+    body = await request.body()
+    if len(body) > MAX_INFERENCE_BODY:
+        raise HTTPException(status_code=413, detail="推理请求体超过 8MB 上限")
+
     try:
         result = await proxy_inference(
             db=db,
             tenant=tenant,
             service=service,
-            path=f"/v1/{path}",
+            path=inference_path,
             method=request.method,
             body=body,
             headers=dict(request.headers),
         )
-    except Exception as e:
-        logger.error(f"推理代理失败: {e}", exc_info=True)
-        raise HTTPException(status_code=502, detail=f"推理服务不可用: {str(e)}")
+    except ServiceNotReadyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"推理上游不可用: {type(exc).__name__}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error(f"推理代理失败: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail="推理代理内部错误") from exc
 
     # 4. 记录审计日志
     status_code = 200
@@ -98,9 +115,11 @@ async def inference_proxy(
     if isinstance(result, StreamingResponse):
         return result
 
+    from app.services.inference_service import upstream_response_headers
+
     return Response(
         content=result.content,
         status_code=result.status_code,
-        headers=dict(result.headers),
+        headers=upstream_response_headers(result.headers),
         media_type=result.headers.get("content-type"),
     )

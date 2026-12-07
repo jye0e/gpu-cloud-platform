@@ -14,15 +14,32 @@ import hashlib
 from pathlib import Path
 from typing import Optional
 
+import asyncio
 import aiofiles
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.auth import TenantContext
 from app.core.logging import logger
-from app.models import Tenant, TenantModel, UploadTask, UploadStatus
+from app.core.paths import (
+    UnsafePathError,
+    remove_task_directory,
+    safe_resolve,
+    validate_model_name,
+    validate_relative_path,
+)
+from app.core.redis import DistributedLock
+from app.core.tenant_locks import tenant_operation_lock
+from app.models import (
+    ImportStatus,
+    ImportTask,
+    Tenant,
+    TenantModel,
+    UploadTask,
+    UploadStatus,
+)
+from app.services.storage_service import ensure_storage_available
 
 
 # 分片大小常量（默认 10MB）
@@ -42,17 +59,19 @@ def _expected_chunk_size(task: UploadTask, index: int) -> int:
 
 
 def _get_tenant_storage(tenant_id: str) -> Path:
-    """获取租户存储目录（确保隔离）"""
-    path = Path(settings.STORAGE_ROOT) / tenant_id / "models"
+    path = safe_resolve(settings.STORAGE_ROOT, f"{tenant_id}/models")
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def _get_tenant_temp(tenant_id: str) -> Path:
-    """获取租户临时分片目录"""
-    path = Path(settings.STORAGE_ROOT) / tenant_id / "temp"
+    path = safe_resolve(settings.STORAGE_ROOT, f"{tenant_id}/temp")
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _task_temp_dir(task: UploadTask) -> Path:
+    return Path(task.temp_dir).resolve(strict=False)
 
 
 def _validate_file_extension(filename: str) -> bool:
@@ -75,11 +94,10 @@ def _validate_manifest(files: list[dict]) -> None:
     seen = set()
     for spec in files:
         name = spec.get("name", "")
-        if not name or name.startswith("/") or "\\" in name or ":" in name:
-            raise ValueError(f"非法文件路径: {name!r}")
-        parts = name.split("/")
-        if any(p in ("", ".", "..") for p in parts):
-            raise ValueError(f"非法文件路径: {name!r}")
+        try:
+            validate_relative_path(name)
+        except UnsafePathError as exc:
+            raise ValueError(str(exc)) from exc
         if name in seen:
             raise ValueError(f"文件清单存在重复: {name}")
         seen.add(name)
@@ -161,15 +179,16 @@ def _detect_dir_format(target_dir: Path) -> str:
     return "safetensors"
 
 
-async def get_tenant_storage_usage(tenant_id: str) -> int:
-    """获取租户当前存储使用量（字节）"""
+async def get_tenant_storage_usage(tenant_id: str, db: AsyncSession | None = None, tenant: Tenant | None = None) -> int:
+    if db is not None and tenant is not None:
+        from app.services.storage_service import get_committed_storage_bytes
+        return await get_committed_storage_bytes(db, tenant.id)
     storage_path = _get_tenant_storage(tenant_id)
-    total = 0
-    if storage_path.exists():
-        for f in storage_path.rglob("*"):
-            if f.is_file():
-                total += f.stat().st_size
-    return total
+    return await asyncio.to_thread(_disk_storage_usage, storage_path)
+
+
+def _disk_storage_usage(storage_path: Path) -> int:
+    return sum(f.stat().st_size for f in storage_path.rglob("*") if f.is_file())
 
 
 async def create_upload_task(
@@ -186,75 +205,79 @@ async def create_upload_task(
     files: 多文件清单（存入 manifest.json），缺省为单文件模式
     """
     if chunk_size > MAX_CHUNK_SIZE:
-        raise ValueError(
-            f"分片大小超过上限: {MAX_CHUNK_SIZE // (1024 * 1024)}MB"
-        )
-
-    # 拒绝路径分隔符：目标路径按 model_name 拼接，含分隔符会写出租户目录
-    if "/" in model_name or "\\" in model_name:
-        raise ValueError("模型名称不能包含路径分隔符")
+        raise ValueError(f"分片大小超过上限: {MAX_CHUNK_SIZE // (1024 * 1024)}MB")
+    if total_size <= 0 or total_size > tenant.storage_quota_gb * 1024**3:
+        raise ValueError("文件总大小无效或超过租户存储配额")
+    try:
+        validate_model_name(model_name)
+    except UnsafePathError as exc:
+        raise ValueError(str(exc)) from exc
 
     if files:
-        # 多文件模式：model_name 为模型目录名，不要求扩展名
         _validate_manifest(files)
         if sum(f["size"] for f in files) != total_size:
-            raise ValueError(
-                f"文件清单总大小({sum(f['size'] for f in files)})与total_size({total_size})不一致"
-            )
-        # 多文件合并为目录，同名已存在时拒绝（目录写入非原子，不覆盖）
-        final_path = _get_tenant_storage(tenant.tenant_id) / model_name
-        if final_path.exists():
-            raise ValueError(
-                f"目标模型已存在: {model_name}，请先删除后再上传"
-            )
+            raise ValueError("文件清单总大小与 total_size 不一致")
     elif not _validate_file_extension(model_name):
         raise ValueError(
             f"不支持的模型文件格式。允许的格式: {', '.join(settings.ALLOWED_MODEL_EXTENSIONS)}"
         )
 
-    # 检查存储配额
-    usage = await get_tenant_storage_usage(tenant.tenant_id)
-    quota_bytes = tenant.storage_quota_gb * 1024 * 1024 * 1024
-    if usage + total_size > quota_bytes:
-        raise ValueError(
-            f"存储空间不足。当前已用: {usage // (1024**3):.1f}GB, "
-            f"配额: {tenant.storage_quota_gb}GB, "
-            f"本次需要: {total_size // (1024**3):.1f}GB"
-        )
-
-    # 计算分片数
-    total_chunks = (total_size + chunk_size - 1) // chunk_size
-
-    # 生成任务ID
     task_id = f"upload_{uuid.uuid4().hex[:16]}"
+    async with tenant_operation_lock(tenant.tenant_id, "storage"):
+        existing_model = await db.execute(
+            select(TenantModel.id).where(
+                TenantModel.tenant_id == tenant.id,
+                TenantModel.model_name == model_name,
+            )
+        )
+        existing_upload = await db.execute(
+            select(UploadTask.id).where(
+                UploadTask.tenant_id == tenant.id,
+                UploadTask.model_name == model_name,
+                UploadTask.status == UploadStatus.UPLOADING,
+            )
+        )
+        existing_import = await db.execute(
+            select(ImportTask.id).where(
+                ImportTask.tenant_id == tenant.id,
+                ImportTask.model_name == model_name,
+                ImportTask.status.in_([ImportStatus.PENDING, ImportStatus.DOWNLOADING]),
+            )
+        )
+        final_path = safe_resolve(_get_tenant_storage(tenant.tenant_id), model_name)
+        if (
+            existing_model.scalar_one_or_none()
+            or existing_upload.scalar_one_or_none()
+            or existing_import.scalar_one_or_none()
+            or await asyncio.to_thread(final_path.exists)
+        ):
+            raise ValueError(f"目标模型已存在或有同名任务进行中: {model_name}")
 
-    # 创建临时目录
-    temp_dir = _get_tenant_temp(tenant.tenant_id) / task_id
-    temp_dir.mkdir(parents=True, exist_ok=True)
+        await ensure_storage_available(db, tenant, total_size)
+        total_chunks = (total_size + chunk_size - 1) // chunk_size
+        temp_dir = _get_tenant_temp(tenant.tenant_id) / task_id
+        await asyncio.to_thread(temp_dir.mkdir, parents=True, exist_ok=False)
+        if files:
+            await asyncio.to_thread(_write_manifest, temp_dir, files)
 
-    if files:
-        _write_manifest(temp_dir, files)
-
-    # 持久化任务记录
-    task = UploadTask(
-        tenant_id=tenant.id,
-        task_id=task_id,
-        model_name=model_name,
-        total_chunks=total_chunks,
-        uploaded_chunks=0,
-        chunk_size=chunk_size,
-        total_size=total_size,
-        status=UploadStatus.UPLOADING,
-        temp_dir=str(temp_dir),
-    )
-    db.add(task)
-    await db.flush()
+        task = UploadTask(
+            tenant_id=tenant.id,
+            task_id=task_id,
+            model_name=model_name,
+            total_chunks=total_chunks,
+            uploaded_chunks=0,
+            chunk_size=chunk_size,
+            total_size=total_size,
+            status=UploadStatus.UPLOADING,
+            temp_dir=str(temp_dir),
+        )
+        db.add(task)
+        await db.flush()
 
     logger.info(
         f"创建上传任务 | tenant={tenant.tenant_id} task={task_id} "
         f"model={model_name} chunks={total_chunks} size={total_size}"
     )
-
     return task
 
 
@@ -288,6 +311,11 @@ async def upload_chunk(
         # 失败（大小/SHA256校验未过）可重传修复：无法定位坏分片，清空临时分片从头传
         for stale in Path(task.temp_dir).glob("chunk_*"):
             stale.unlink(missing_ok=True)
+        await db.execute(
+            update(UploadTask)
+            .where(UploadTask.id == task.id)
+            .values(uploaded_chunks=0)
+        )
         task.uploaded_chunks = 0
         task.status = UploadStatus.UPLOADING
         logger.info(f"失败任务恢复重传 | task={task_id}")
@@ -302,8 +330,11 @@ async def upload_chunk(
             f"实际 {len(chunk_data)} 字节"
         )
 
-    # 检查分片是否已存在（断点续传）
-    chunk_file = Path(task.temp_dir) / f"chunk_{chunk_index:06d}"
+    temp_dir = _task_temp_dir(task)
+    expected_parent = _get_tenant_temp(tenant.tenant_id).resolve()
+    if temp_dir.parent != expected_parent or temp_dir.name != task_id:
+        raise ValueError("上传任务临时目录不安全")
+    chunk_file = temp_dir / f"chunk_{chunk_index:06d}"
     if chunk_file.exists():
         if chunk_file.stat().st_size == expected_size:
             # 以磁盘为准重算进度：修复“分片已落盘但计数未持久化”导致永远凑不满的死锁
@@ -318,24 +349,26 @@ async def upload_chunk(
                     and f.stat().st_size == _expected_chunk_size(task, idx)
                 ):
                     count += 1
-            task.uploaded_chunks = count
+            await _persist_chunk_count(db, task, count)
             await db.flush()
             logger.debug(f"分片已存在，跳过 | task={task_id} chunk={chunk_index}")
             return task
         # 半截分片：大小不符则删除后重写
         chunk_file.unlink()
 
-    # 写入分片
-    async with aiofiles.open(chunk_file, "wb") as f:
-        await f.write(chunk_data)
+    temp_chunk = temp_dir / f"chunk_{chunk_index:06d}.{uuid.uuid4().hex}.tmp"
+    try:
+        async with aiofiles.open(temp_chunk, "wb") as f:
+            await f.write(chunk_data)
+            await f.flush()
+        if await asyncio.to_thread(lambda: temp_chunk.stat().st_size) != expected_size:
+            raise ValueError("分片写入磁盘大小不符")
+        await asyncio.to_thread(os.replace, temp_chunk, chunk_file)
+    finally:
+        await asyncio.to_thread(temp_chunk.unlink, missing_ok=True)
 
-    if chunk_file.stat().st_size != expected_size:
-        raise ValueError(
-            f"分片写入磁盘大小不符: 预期 {expected_size}, 实际 {chunk_file.stat().st_size}"
-        )
-
-    # 更新进度
-    task.uploaded_chunks += 1
+    valid_count = await asyncio.to_thread(_count_valid_chunks, task, temp_dir)
+    await _persist_chunk_count(db, task, valid_count)
     await db.flush()
 
     logger.debug(
@@ -345,16 +378,58 @@ async def upload_chunk(
     return task
 
 
+async def _persist_chunk_count(db: AsyncSession, task: UploadTask, count: int) -> None:
+    # 并发分片会话各自按磁盘快照重算，提交顺序不定；计数只允许单调递增，防止旧快照回退覆盖新值
+    await db.execute(
+        update(UploadTask)
+        .where(UploadTask.id == task.id, UploadTask.uploaded_chunks < count)
+        .values(uploaded_chunks=count)
+    )
+    task.uploaded_chunks = max(task.uploaded_chunks, count)
+
+
+def _count_valid_chunks(task: UploadTask, temp_dir: Path) -> int:
+    count = 0
+    for index in range(task.total_chunks):
+        path = temp_dir / f"chunk_{index:06d}"
+        try:
+            if path.stat().st_size == _expected_chunk_size(task, index):
+                count += 1
+        except FileNotFoundError:
+            continue
+    return count
+
+
+def _merge_chunks(task: UploadTask, temp_dir: Path, merged_file: Path):
+    digest = hashlib.sha256()
+    total_written = 0
+    with open(merged_file, "wb") as out_f:
+        for index in range(task.total_chunks):
+            chunk_file = temp_dir / f"chunk_{index:06d}"
+            with open(chunk_file, "rb") as in_f:
+                while data := in_f.read(1024 * 1024):
+                    out_f.write(data)
+                    digest.update(data)
+                    total_written += len(data)
+    return total_written, digest.hexdigest()
+
+
 async def complete_upload(
     db: AsyncSession,
     tenant: Tenant,
     task_id: str,
     expected_sha256: Optional[str] = None,
 ) -> TenantModel:
-    """
-    完成上传：合并所有分片，校验完整性，移动到最终存储位置
-    expected_sha256: 可选的期望文件哈希（64位十六进制），提供则比对内容完整性
-    """
+    async with DistributedLock(f"upload-complete:{task_id}", ttl=3600, max_wait=120):
+        return await _complete_upload_unlocked(db, tenant, task_id, expected_sha256)
+
+
+async def _complete_upload_unlocked(
+    db: AsyncSession,
+    tenant: Tenant,
+    task_id: str,
+    expected_sha256: Optional[str] = None,
+) -> TenantModel:
     result = await db.execute(
         select(UploadTask).where(
             UploadTask.task_id == task_id,
@@ -365,135 +440,103 @@ async def complete_upload(
 
     if task is None:
         raise ValueError(f"上传任务不存在: {task_id}")
-
-    # 以磁盘为准校验所有分片（存在且大小等于期望值），不信任数据库计数
-    missing = []
-    for i in range(task.total_chunks):
-        chunk_file = Path(task.temp_dir) / f"chunk_{i:06d}"
-        if (
-            not chunk_file.exists()
-            or chunk_file.stat().st_size != _expected_chunk_size(task, i)
-        ):
-            missing.append(i)
-    if missing:
-        raise ValueError(
-            f"分片不完整: 缺失或大小不符 {len(missing)} 片, "
-            f"例如索引 {missing[:5]}"
+    if task.status == UploadStatus.COMPLETED and task.final_path:
+        existing = await db.execute(
+            select(TenantModel).where(
+                TenantModel.tenant_id == tenant.id,
+                TenantModel.model_name == task.model_name,
+            )
         )
+        model = existing.scalar_one_or_none()
+        if model is not None:
+            return model
+    if task.status == UploadStatus.CANCELLED:
+        raise ValueError("上传任务已取消")
+
+    temp_dir = _task_temp_dir(task)
+    expected_parent = _get_tenant_temp(tenant.tenant_id).resolve()
+    if temp_dir.parent != expected_parent or temp_dir.name != task_id:
+        raise ValueError("上传任务临时目录不安全")
+
+    valid_count = await asyncio.to_thread(_count_valid_chunks, task, temp_dir)
+    if valid_count != task.total_chunks:
+        raise ValueError(f"分片不完整: {task.total_chunks - valid_count} 片缺失或大小不符")
     task.uploaded_chunks = task.total_chunks
 
-    # 多文件模式：按清单切分为目录；单文件模式：落一个文件
-    manifest = _load_manifest(task)
+    manifest = await asyncio.to_thread(_load_manifest, task)
     storage_path = _get_tenant_storage(tenant.tenant_id)
-    final_path = storage_path / task.model_name
+    final_path = safe_resolve(storage_path, task.model_name)
+    if await asyncio.to_thread(final_path.exists):
+        raise ValueError(f"目标模型已存在: {task.model_name}")
 
-    if manifest and final_path.exists():
-        # create 时已查过，此处防合并窗口内的同名竞争
-        raise ValueError(
-            f"目标模型已存在: {task.model_name}，请先删除后再上传"
+    merged_file = temp_dir / "merged.bin"
+    try:
+        total_written, file_sha256 = await asyncio.to_thread(
+            _merge_chunks, task, temp_dir, merged_file
         )
-
-    logger.info(f"开始合并分片 | task={task_id} -> {final_path}")
-
-    # 先合并到临时文件：校验通过前不碰最终位置，避免半截产物
-    merged_file = Path(task.temp_dir) / "merged.bin"
-    sha256_hash = hashlib.sha256()
-    total_written = 0
-
-    with open(merged_file, "wb") as out_f:
-        for i in range(task.total_chunks):
-            chunk_file = Path(task.temp_dir) / f"chunk_{i:06d}"
-            if not chunk_file.exists():
-                raise ValueError(f"分片文件缺失: chunk_{i:06d}")
-
-            with open(chunk_file, "rb") as in_f:
-                while True:
-                    data = in_f.read(1024 * 1024)  # 1MB 读写缓冲
-                    if not data:
-                        break
-                    out_f.write(data)
-                    sha256_hash.update(data)
-                    total_written += len(data)
-
-    # 校验总大小
-    if total_written != task.total_size:
-        logger.error(
-            f"文件大小校验失败 | expected={task.total_size} actual={total_written}"
-        )
-        merged_file.unlink(missing_ok=True)
-        task.status = UploadStatus.FAILED
-        # 先提交再抛错：get_db 捕获异常后会回滚，否则 FAILED 不会落库
-        await db.commit()
-        raise ValueError(
-            f"文件大小校验失败: 预期 {task.total_size}, 实际 {total_written}"
-        )
-
-    # 计算整体 SHA256（单文件=文件哈希；多文件=按清单顺序拼接流哈希）
-    file_sha256 = sha256_hash.hexdigest()
-
-    # 比对期望哈希（仅大小校验无法发现内容损坏）
-    expect = (expected_sha256 or "").strip().lower()
-    if expect and file_sha256 != expect:
-        logger.error(
-            f"SHA256校验失败 | task={task_id} expect={expect} actual={file_sha256}"
-        )
-        merged_file.unlink(missing_ok=True)
-        task.status = UploadStatus.FAILED
-        # 先提交再抛错：get_db 捕获异常后会回滚，否则 FAILED 不会落库
-        await db.commit()
-        raise ValueError(
-            f"SHA256校验失败: 预期 {expect}, 实际 {file_sha256}"
-        )
-
-    # 落盘到最终位置
-    if manifest:
-        try:
-            _split_to_dir(merged_file, final_path, manifest)
-        except (OSError, ValueError) as e:
-            # 切分半成品目录不可信，整体清除
-            shutil.rmtree(final_path, ignore_errors=True)
-            merged_file.unlink(missing_ok=True)
-            task.status = UploadStatus.FAILED
-            await db.commit()
-            raise ValueError(f"切分模型文件失败: {e}")
-        merged_file.unlink(missing_ok=True)
-        model_format = _detect_dir_format(final_path)
-    else:
-        if final_path.exists() and final_path.is_dir():
-            # 单文件名撞上已有模型目录：不能覆盖非空目录
-            merged_file.unlink(missing_ok=True)
+        if total_written != task.total_size:
             raise ValueError(
-                f"目标位置已存在同名模型目录: {task.model_name}，请先删除后再上传"
+                f"文件大小校验失败: 预期 {task.total_size}, 实际 {total_written}"
             )
-        final_path.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(merged_file, final_path)  # 原子替换，保持单文件覆盖语义
-        model_format = _get_file_format(task.model_name)
+        expect = (expected_sha256 or "").strip().lower()
+        if expect and expect != file_sha256:
+            raise ValueError(f"SHA256校验失败: 预期 {expect}, 实际 {file_sha256}")
 
-    # 清理临时分片
-    shutil.rmtree(task.temp_dir, ignore_errors=True)
+        staging_path = storage_path / f".staging-{task_id}"
+        if manifest:
+            await asyncio.to_thread(staging_path.mkdir)
+            await asyncio.to_thread(_split_to_dir, merged_file, staging_path, manifest)
+            model_format = await asyncio.to_thread(_detect_dir_format, staging_path)
+        else:
+            staging_file = storage_path / f".staging-{task_id}-{task.model_name}"
+            await asyncio.to_thread(os.replace, merged_file, staging_file)
+            staging_path = staging_file
+            model_format = _get_file_format(task.model_name)
 
-    # 创建模型记录
-    model = TenantModel(
-        tenant_id=tenant.id,
-        model_name=task.model_name,
-        model_path=str(final_path),
-        model_format=model_format,
-        file_size_bytes=total_written,
-        file_sha256=file_sha256,
+        async with tenant_operation_lock(tenant.tenant_id, "storage"):
+            duplicate = await db.execute(
+                select(TenantModel.id).where(
+                    TenantModel.tenant_id == tenant.id,
+                    TenantModel.model_name == task.model_name,
+                )
+            )
+            if duplicate.scalar_one_or_none() or await asyncio.to_thread(final_path.exists):
+                raise ValueError(f"目标模型已存在: {task.model_name}")
+            await asyncio.to_thread(os.replace, staging_path, final_path)
+
+        model = TenantModel(
+            tenant_id=tenant.id,
+            model_name=task.model_name,
+            served_model_name=task.model_name,
+            model_path=str(final_path),
+            model_format=model_format,
+            file_size_bytes=total_written,
+            file_sha256=file_sha256,
+        )
+        db.add(model)
+        task.status = UploadStatus.COMPLETED
+        task.final_path = str(final_path)
+        await db.flush()
+    except Exception as exc:
+        task.status = UploadStatus.FAILED
+        if isinstance(exc, ValueError):
+            await db.commit()
+        raise
+    finally:
+        await asyncio.to_thread(merged_file.unlink, missing_ok=True)
+        staging = storage_path / f".staging-{task_id}"
+        if await asyncio.to_thread(staging.exists):
+            await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
+        for candidate in storage_path.glob(f".staging-{task_id}-*"):
+            await asyncio.to_thread(candidate.unlink, missing_ok=True)
+
+    await asyncio.to_thread(
+        remove_task_directory, temp_dir, expected_parent, task_id
     )
-    db.add(model)
-
-    # 更新任务状态
-    task.status = UploadStatus.COMPLETED
-    task.final_path = str(final_path)
-    await db.flush()
-
     logger.info(
         f"模型上传完成 | tenant={tenant.tenant_id} model={task.model_name} "
-        f"files={len(manifest) if manifest else 1} size={total_written} "
-        f"sha256={file_sha256[:16]}..."
+        f"size={total_written} sha256={file_sha256[:16]}..."
     )
-
     return model
 
 
@@ -529,11 +572,59 @@ async def cancel_upload_task(
     if task is None:
         raise ValueError(f"上传任务不存在: {task_id}")
 
-    # 清理临时分片
-    if task.temp_dir:
-        shutil.rmtree(task.temp_dir, ignore_errors=True)
-
+    if task.status == UploadStatus.COMPLETED:
+        raise ValueError("已完成的上传任务不能取消")
+    temp_dir = _task_temp_dir(task)
+    parent = _get_tenant_temp(tenant.tenant_id).resolve()
+    await asyncio.to_thread(remove_task_directory, temp_dir, parent, task_id)
     task.status = UploadStatus.CANCELLED
     await db.flush()
-
     logger.info(f"上传任务已取消 | task={task_id}")
+
+
+async def delete_model(db: AsyncSession, tenant: Tenant, model_id: int) -> None:
+    from app.models import DeployedService
+
+    model = await db.scalar(
+        select(TenantModel).where(
+            TenantModel.id == model_id,
+            TenantModel.tenant_id == tenant.id,
+        )
+    )
+    if model is None:
+        raise LookupError("模型不存在")
+    refs = await db.scalar(
+        select(DeployedService.id).where(DeployedService.model_id == model_id).limit(1)
+    )
+    if refs is not None:
+        raise ValueError("模型仍被服务记录引用，请先删除相关服务（包括已停止和异常服务）")
+
+    path = Path(model.model_path).resolve(strict=False)
+    storage = _get_tenant_storage(tenant.tenant_id).resolve()
+    try:
+        path.relative_to(storage)
+    except ValueError as exc:
+        raise ValueError("模型路径越界，拒绝删除") from exc
+    if path == storage:
+        raise ValueError("拒绝删除模型存储根目录")
+
+    shared = await db.scalar(
+        select(TenantModel.id).where(
+            TenantModel.tenant_id == tenant.id,
+            TenantModel.model_path == model.model_path,
+            TenantModel.id != model.id,
+        ).limit(1)
+    )
+    if shared is None:
+        await asyncio.to_thread(_delete_model_path, path)
+    await db.delete(model)
+    await db.flush()
+
+
+def _delete_model_path(path: Path) -> None:
+    if path.is_symlink():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+    elif path.exists():
+        path.unlink()

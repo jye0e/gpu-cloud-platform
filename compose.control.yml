@@ -1,0 +1,159 @@
+# 控制面集群部署：docker compose -f compose.control.yml --env-file .env up -d
+# 扩容：docker compose -f compose.control.yml --env-file .env up -d --scale gpu-cloud-platform=N
+# 注意：当前应用代码包含 PostgreSQL advisory lock 和节点跳过迁移逻辑，
+# 但真实并发迁移尚未在本机验证。首次建库/升级仍建议先单副本确认到达 head，再扩容。
+#
+# 默认所有宿主端口只绑 127.0.0.1。跨机节点需要访问 PostgreSQL/Redis 时，
+# 显式把 POSTGRES_BIND_ADDRESS / REDIS_BIND_ADDRESS 设为节点可达的受控内网地址，
+# 并用防火墙只允许已知节点 IP；不要默认绑定 0.0.0.0。
+# HTTPS 应由受信负载均衡器/反向代理终止，公网部署不要直接开放明文 80。
+
+x-app-command: &app-command
+  - /bin/sh
+  - -ec
+  - |
+    python -c '
+    import os, sys
+    from urllib.parse import urlsplit
+    pg = urlsplit(os.environ["DATABASE_URL"])
+    rd = urlsplit(os.environ["REDIS_URL"])
+    if pg.scheme != "postgresql+asyncpg" or not pg.password:
+        sys.exit("Production requires PostgreSQL DATABASE_URL with a password")
+    if rd.scheme not in ("redis", "rediss") or not rd.password:
+        sys.exit("Production requires REDIS_URL with a password")
+    '
+    exec python -m app.main
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: gpu-cloud-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gpu_cloud
+      POSTGRES_USER: gpu_cloud
+      # 原始密码；DATABASE_URL 内必须使用 URL 编码后的同一密码。
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?请设置强随机 POSTGRES_PASSWORD}"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gpu_cloud -d gpu_cloud"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    container_name: gpu-cloud-redis
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"'
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?请设置强随机 REDIS_PASSWORD}"
+      REDISCLI_AUTH: "${REDIS_PASSWORD:?请设置强随机 REDIS_PASSWORD}"
+    volumes:
+      - ./data/redis:/data
+    ports:
+      - "${REDIS_BIND_ADDRESS:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  gpu-cloud-platform:
+    image: gpu-cloud-platform:latest
+    # 不设置 container_name：Compose 扩容多副本时不允许固定容器名。
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: *app-command
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+      # STORAGE_HOST 是宿主机/NFS 实际路径；HOST_STORAGE_ROOT 应与 Docker daemon 视角一致。
+      - ${STORAGE_HOST:-/mnt/nfs/models}:/data/models
+      - ./logs:/app/logs
+      # 仅用于无节点时的本机兜底；集群稳定后仍建议限制该高权限 socket 的使用范围。
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      ENVIRONMENT: "production"
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8000"
+      APP_DEBUG: "false"
+
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?生产必须设置至少32字符的随机 JWT_SECRET_KEY}"
+      JWT_ALGORITHM: "${JWT_ALGORITHM:-HS256}"
+      JWT_EXPIRE_HOURS: "${JWT_EXPIRE_HOURS:-24}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:?生产必须设置至少32字符的随机 ADMIN_TOKEN}"
+      CORS_ALLOW_ORIGINS: "${CORS_ALLOW_ORIGINS:-}"
+      RATE_LIMIT_FAIL_CLOSED: "${RATE_LIMIT_FAIL_CLOSED:-false}"
+
+      DATABASE_URL: "${DATABASE_URL:?生产必须配置 PostgreSQL DATABASE_URL，密码需 URL 编码}"
+      REDIS_URL: "${REDIS_URL:?生产必须配置带密码的 REDIS_URL，密码需 URL 编码}"
+
+      STORAGE_ROOT: "/data/models"
+      HOST_STORAGE_ROOT: "${HOST_STORAGE_ROOT:-/mnt/nfs/models}"
+      LOG_DIR: "./logs"
+      DOCKER_SOCKET: "unix:///var/run/docker.sock"
+      IMAGE_MIRROR_PREFIX: "${IMAGE_MIRROR_PREFIX:-}"
+
+      NODE_ROLE: "control"
+      NODE_NAME: "${NODE_NAME:-}"
+      NODE_IP: "${NODE_IP:-}"
+      NODE_AGENT_PORT: "${NODE_AGENT_PORT:-8100}"
+      NODE_INFERENCE_BIND_IP: "${NODE_INFERENCE_BIND_IP:-127.0.0.1}"
+      NODE_HEALTH_CHECK_HOST: "${NODE_HEALTH_CHECK_HOST:-host.docker.internal}"
+      CONTROL_PLANE_URL: "${CONTROL_PLANE_URL:-http://gpu-cloud-platform:8000}"
+      INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:?控制面必须设置至少32字符且与节点一致的 INTERNAL_API_TOKEN}"
+      HEARTBEAT_INTERVAL: "${HEARTBEAT_INTERVAL:-10}"
+
+      DEFAULT_ENGINE: "${DEFAULT_ENGINE:-vllm}"
+      CUSTOM_IMAGE: "${CUSTOM_IMAGE:-}"
+      VLLM_IMAGE: "${VLLM_IMAGE:-vllm/vllm-openai:v0.26.0}"
+      TENSORRT_LLM_IMAGE: "${TENSORRT_LLM_IMAGE:-nvcr.io/nvidia/tensorrt-llm:latest}"
+      LM_DEPLOY_IMAGE: "${LM_DEPLOY_IMAGE:-openmmlab/lmdeploy:latest}"
+      SGLANG_IMAGE: "${SGLANG_IMAGE:-lmsysorg/sglang:latest}"
+      TGI_IMAGE: "${TGI_IMAGE:-ghcr.io/huggingface/text-generation-inference:latest}"
+      OLLAMA_IMAGE: "${OLLAMA_IMAGE:-ollama/ollama:latest}"
+
+      GPU_MEMORY_RESERVE_MB: "${GPU_MEMORY_RESERVE_MB:-2048}"
+      MAX_TENANTS_PER_GPU: "${MAX_TENANTS_PER_GPU:-2}"
+      DEFAULT_GPU_MEMORY_UTIL: "${DEFAULT_GPU_MEMORY_UTIL:-0.4}"
+      DEFAULT_MAX_MODEL_LEN: "${DEFAULT_MAX_MODEL_LEN:-4096}"
+      DEFAULT_STORAGE_QUOTA_GB: "${DEFAULT_STORAGE_QUOTA_GB:-50}"
+      DEFAULT_QPS_LIMIT: "${DEFAULT_QPS_LIMIT:-10}"
+
+      GATEWAY_RATE_LIMIT: "${GATEWAY_RATE_LIMIT:-100}"
+      IDLE_TIMEOUT_MINUTES: "${IDLE_TIMEOUT_MINUTES:-30}"
+      # nginx 会覆盖 X-Real-IP；应用端口不直接发布到宿主机。
+      TRUST_PROXY_HEADERS: "true"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      ALLOWED_MODEL_EXTENSIONS: "${ALLOWED_MODEL_EXTENSIONS:-[\".safetensors\",\".gguf\",\".bin\",\".pt\",\".pth\"]}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: gpu-cloud-nginx
+    restart: unless-stopped
+    depends_on:
+      gpu-cloud-platform:
+        condition: service_healthy
+    ports:
+      # 默认仅本机；对外提供 HTTP/HTTPS 前显式绑定受控入口地址并配置 TLS。
+      - "${NGINX_BIND_ADDRESS:-127.0.0.1}:${NGINX_PORT:-80}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+# 多控制面实例必须使用 PostgreSQL 和共享 NFS；扩容前先备份并验证迁移。
+# 应用当前的启动迁移并发锁与节点跳过迁移需由应用实现确认，不能仅靠本 Compose 文件保证。

@@ -34,6 +34,9 @@ export default function InferencePage() {
 
   const messagesEndRef = useRef(null)
   const abortControllerRef = useRef(null)
+  const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
+  const sendingRef = useRef(false)
 
   // 根据 service_name 查找对应的 model_name
   const selectedServiceInfo = services.find(s => s.service_name === selectedService)
@@ -49,18 +52,27 @@ export default function InferencePage() {
   }
 
   useEffect(() => {
+    mountedRef.current = true
+    let active = true
     deployApi.listServices().then(data => {
+      if (!active || !mountedRef.current) return
       const running = (data.services || []).filter(s => s.status === 'running')
       setServices(running)
       if (running.length > 0) {
         setSelectedService(running[0].service_name)
       }
       setLoading(false)
-    }).catch(() => setLoading(false))
+    }).catch(() => {
+      if (active && mountedRef.current) setLoading(false)
+    })
 
-    // 组件卸载时清理未完成的请求
+    // 卸载后忽略旧响应，并中止进行中的推理
     return () => {
+      active = false
+      mountedRef.current = false
+      requestSeqRef.current += 1
       abortControllerRef.current?.abort()
+      abortControllerRef.current = null
     }
   }, [])
 
@@ -69,21 +81,24 @@ export default function InferencePage() {
   }, [messages])
 
   const handleSend = async () => {
-    if (!input.trim() || !selectedService || sending) return
+    if (!input.trim() || !selectedService || sendingRef.current) return
 
     const userMsg = { role: 'user', content: input.trim() }
-    const newMessages = [...messages, userMsg]
+    const history = [...messages, userMsg]
     const assistantMsg = {
       role: 'assistant',
       content: '',
       reasoning: '',
       streaming: true,
     }
-    setMessages([...newMessages, assistantMsg])
+    const requestId = ++requestSeqRef.current
+    const isCurrent = () => mountedRef.current && requestSeqRef.current === requestId
+
+    setMessages([...history, assistantMsg])
     setInput('')
     setSending(true)
+    sendingRef.current = true
 
-    // 创建新的 AbortController
     const controller = new AbortController()
     abortControllerRef.current = controller
 
@@ -91,9 +106,10 @@ export default function InferencePage() {
       if (streaming) {
         await inferenceApi.chatStream(
           selectedService,
-          [...messages, userMsg],
+          history,
           genParams,
           (chunk) => {
+            if (!isCurrent()) return
             if (chunk.done) {
               setMessages(prev => prev.map((m, i) =>
                 i === prev.length - 1 ? { ...m, streaming: false } : m
@@ -117,11 +133,13 @@ export default function InferencePage() {
       } else {
         const resp = await inferenceApi.chat(
           selectedService,
-          [...messages, userMsg],
+          history,
           genParams,
           modelName,
+          controller.signal,
         )
         if (resp.error) throw new Error(resp.error.message || '推理失败')
+        if (!isCurrent()) return
 
         const assistantMsgFinal = {
           role: 'assistant',
@@ -129,29 +147,60 @@ export default function InferencePage() {
           reasoning: resp.choices?.[0]?.message?.reasoning_content || '',
           streaming: false,
         }
-        setMessages([...newMessages, assistantMsgFinal])
+        setMessages([...history, assistantMsgFinal])
       }
-    } catch (err) {
-      // AbortError 是主动中止，不算错误
-      if (err.name === 'AbortError' || controller.signal.aborted) {
+      if (isCurrent()) {
+        // 正常 [DONE] 已在回调中结束 streaming；此处仅兜底
         setMessages(prev => prev.map((m, i) =>
           i === prev.length - 1 ? { ...m, streaming: false } : m
         ))
-      } else {
-        setMessages(prev => prev.map((m, i) =>
-          i === prev.length - 1 ? { ...m, error: true, content: `❌ 请求失败: ${err.message}`, streaming: false } : m
-        ))
-        toast(`推理失败: ${err.message}`, 'error')
       }
+    } catch (err) {
+      if (!isCurrent()) return
+      const aborted = err.name === 'AbortError' || controller.signal.aborted
+      setMessages(prev => prev.map((m, i) => {
+        if (i !== prev.length - 1) return m
+        if (aborted) {
+          return {
+            ...m,
+            streaming: false,
+            stopped: true,
+            content: m.content || '已停止生成',
+          }
+        }
+        return {
+          ...m,
+          error: true,
+          content: `❌ 请求失败: ${err.message}`,
+          streaming: false,
+        }
+      }))
+      if (!aborted) toast(`推理失败: ${err.message}`, 'error')
     } finally {
-      setSending(false)
-      abortControllerRef.current = null
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null
+      }
+      if (isCurrent()) {
+        sendingRef.current = false
+        setSending(false)
+      }
     }
   }
 
   const handleStop = () => {
+    if (!sendingRef.current) return
+    requestSeqRef.current += 1
     abortControllerRef.current?.abort()
+    abortControllerRef.current = null
+    sendingRef.current = false
     setSending(false)
+    if (mountedRef.current) {
+      setMessages(prev => prev.map((m, i) =>
+        i === prev.length - 1
+          ? { ...m, streaming: false, stopped: !m.error, content: m.content || (m.error ? m.content : '已停止生成') }
+          : m
+      ))
+    }
   }
 
   const handleKeyDown = (e) => {
@@ -162,7 +211,11 @@ export default function InferencePage() {
   }
 
   const handleClear = () => {
+    requestSeqRef.current += 1
     abortControllerRef.current?.abort()
+    abortControllerRef.current = null
+    sendingRef.current = false
+    setSending(false)
     setMessages([])
   }
 
@@ -251,8 +304,8 @@ export default function InferencePage() {
             <Select
               value={selectedService}
               onChange={(e) => {
+                handleClear() // 切换服务时中止旧流并清空对话，避免写入新会话
                 setSelectedService(e.target.value)
-                setMessages([])  // 切换服务时清空对话
               }}
               options={services.map(s => ({ value: s.service_name, label: `${s.service_name} (${s.model_name})` }))}
             />

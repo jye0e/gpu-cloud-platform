@@ -248,20 +248,21 @@ def build_engine_command(
         return []
 
 
-def get_health_check_url(engine_type: str, engine_config: EngineConfig, port: int) -> str:
-    """获取健康检查 URL"""
+def get_health_check_path(engine_type: str, engine_config: EngineConfig) -> str:
+    """获取健康检查路径（不含 host:port，控制面与节点共用）"""
     if engine_type == EngineType.VLLM.value:
         # vLLM v0.26.0+ 没有 /health 端点，使用 /v1/models 代替
-        return f"http://127.0.0.1:{port}/v1/models"
+        return "/v1/models"
     elif engine_type == EngineType.TENSORRT_LLM.value:
-        return f"http://127.0.0.1:{port}/v1/health"
+        return "/v1/health"
     elif engine_type == EngineType.LM_DEPLOY.value:
-        return f"http://127.0.0.1:{port}/v1/models"
-    elif engine_type == EngineType.SGLANG.value:
-        return f"http://127.0.0.1:{port}/health"
-    elif engine_type == EngineType.TGI.value:
-        return f"http://127.0.0.1:{port}/health"
+        return "/v1/models"
     elif engine_type == EngineType.OLLAMA.value:
-        return f"http://127.0.0.1:{port}/api/tags"
+        return "/api/tags"
     else:
-        return f"http://127.0.0.1:{port}{engine_config.health_check_path}"
+        return engine_config.health_check_path
+
+
+def get_health_check_url(engine_type: str, engine_config: EngineConfig, port: int, host: str = "127.0.0.1") -> str:
+    """获取健康检查 URL"""
+    return f"http://{host}:{port}{get_health_check_path(engine_type, engine_config)}"

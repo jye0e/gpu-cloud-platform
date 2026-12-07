@@ -12,7 +12,7 @@ import {
   Pause, Play, Trash2, CloudUpload, Download, X, ArrowRight
 } from 'lucide-react'
 import {
-  Card, Button, Progress, toast, EmptyState, Select
+  Card, Button, Progress, toast, Select
 } from '../components/ui'
 import { uploadApi } from '../api/client'
 
@@ -20,10 +20,12 @@ const CHUNK_SIZE = 10 * 1024 * 1024 // 10MB
 const WEIGHT_EXTS = ['safetensors', 'gguf', 'bin', 'pt', 'pth']
 
 const IMPORT_STATUS_MAP = {
+  pending: { label: '等待中', color: 'text-amber-400' },
   downloading: { label: '下载中', color: 'text-brand-300' },
   completed: { label: '已完成', color: 'text-emerald-400' },
   failed: { label: '失败', color: 'text-red-400' },
   cancelled: { label: '已取消', color: 'text-slate-500' },
+  interrupted: { label: '已中断', color: 'text-red-400' },
 }
 
 export default function UploadPage() {
@@ -48,6 +50,24 @@ export default function UploadPage() {
   const [repoId, setRepoId] = useState('')
   const [importing, setImporting] = useState(false)
   const [importTasks, setImportTasks] = useState([])
+  const [cancelling, setCancelling] = useState(false)
+  const [cancellingImportId, setCancellingImportId] = useState(null)
+
+  const mountedRef = useRef(true)
+  const uploadRunningRef = useRef(false)
+  const uploadAbortRef = useRef(null)
+  const activeTaskIdRef = useRef(null)
+  const importFetchingRef = useRef(false)
+  const importStartingRef = useRef(false)
+  const importCancellingRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      uploadAbortRef.current?.abort()
+    }
+  }, [])
 
   const formatSize = (bytes) => {
     if (bytes < 1024) return `${bytes} B`
@@ -114,7 +134,7 @@ export default function UploadPage() {
   }
 
   const startUpload = async () => {
-    if (entries.length === 0) return
+    if (entries.length === 0 || uploadRunningRef.current) return
 
     const multi = entries.length > 1 || entries.some(e => e.name.includes('/'))
     if (multi && !modelName.trim()) {
@@ -122,6 +142,10 @@ export default function UploadPage() {
       return
     }
 
+    const controller = new AbortController()
+    uploadAbortRef.current = controller
+    uploadRunningRef.current = true
+    activeTaskIdRef.current = null
     setUploading(true)
     setPaused(false)
     pauseRef.current = false
@@ -160,8 +184,9 @@ export default function UploadPage() {
         ...(multi
           ? { files: entries.map(e => ({ name: e.name, size: e.file.size })) }
           : {}),
-      })
+      }, controller.signal)
 
+      activeTaskIdRef.current = initResp.task_id
       setTaskId(initResp.task_id)
       setProgress({
         current: initResp.uploaded_chunks,
@@ -174,20 +199,23 @@ export default function UploadPage() {
         if (cancelRef.current) break
 
         // 暂停检测
-        while (pauseRef.current && !cancelRef.current) {
+        while (pauseRef.current && !cancelRef.current && !controller.signal.aborted) {
           await new Promise(r => setTimeout(r, 500))
         }
         if (cancelRef.current) break
+        if (controller.signal.aborted) throw new DOMException('Upload aborted', 'AbortError')
 
         await uploadApi.uploadChunk(initResp.task_id, i, sliceStream(i), (loaded) => {
-          // 片内字节级进度：大分片慢网下进度条不再长时间停滞
+          // 片内进度仅表示本分片已发送，不代表服务端已接收成功
+          if (!mountedRef.current || controller.signal.aborted) return
           setProgress({
             current: i,
             total: totalChunks,
             percent: (Math.min(i * CHUNK_SIZE + loaded, offset) / offset) * 100,
           })
-        })
+        }, controller.signal)
 
+        if (!mountedRef.current || controller.signal.aborted) break
         setProgress({
           current: i + 1,
           total: totalChunks,
@@ -195,29 +223,29 @@ export default function UploadPage() {
         })
       }
 
-      if (cancelRef.current) {
-        toast('上传已取消', 'warning')
-        setUploading(false)
+      if (cancelRef.current || controller.signal.aborted) {
         return
       }
 
-      // 3. 完成上传（合并/切分校验耗时，显示独立状态避免误以为卡死）
+      // 3. 仅 complete 成功后显示上传完成；失败保留重试入口
+      if (!mountedRef.current) return
       toast('正在合并分片...', 'info')
       setMerging(true)
-      try {
-        const result = await uploadApi.complete(initResp.task_id)
-        setCompleted(true)
-        toast(`模型上传完成: ${result.model_name}`, 'success')
-      } finally {
+      const result = await uploadApi.complete(initResp.task_id, controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) return
+      setCompleted(true)
+      toast(`模型上传完成: ${result.model_name}`, 'success')
+    } catch (err) {
+      if (!mountedRef.current || err.name === 'AbortError' || controller.signal.aborted) return
+      setError(err.message || '上传失败')
+      toast(`上传失败: ${err.message}`, 'error')
+    } finally {
+      uploadRunningRef.current = false
+      uploadAbortRef.current = null
+      if (mountedRef.current) {
+        setUploading(false)
         setMerging(false)
       }
-      setUploading(false)
-
-    } catch (err) {
-      console.error('Upload error:', err)
-      setError(err.message || '上传失败')
-      setUploading(false)
-      toast(`上传失败: ${err.message}`, 'error')
     }
   }
 
@@ -227,22 +255,32 @@ export default function UploadPage() {
   }
 
   const handleCancel = async () => {
+    if (cancelling || cancelRef.current) return
     cancelRef.current = true
-    if (taskId) {
+    setCancelling(true)
+    uploadAbortRef.current?.abort()
+    const cancelTaskId = activeTaskIdRef.current || taskId
+    if (cancelTaskId) {
       try {
-        await uploadApi.cancel(taskId)
-      } catch (e) {
-        // ignore
+        await uploadApi.cancel(cancelTaskId)
+      } catch {
+        // 本地分片发送已中止；服务端取消失败不阻塞用户重置，任务可稍后过期清理
       }
     }
-    setUploading(false)
-    setPaused(false)
-    setTaskId(null)
-    setProgress({ current: 0, total: 0, percent: 0 })
-    toast('上传已取消', 'warning')
+    activeTaskIdRef.current = null
+    if (mountedRef.current) {
+      setCancelling(false)
+      setUploading(false)
+      setMerging(false)
+      setPaused(false)
+      setTaskId(null)
+      setProgress({ current: 0, total: 0, percent: 0 })
+      toast('上传已取消', 'warning')
+    }
   }
 
   const handleReset = () => {
+    if (uploadRunningRef.current) return
     setEntries([])
     setModelName('')
     setTaskId(null)
@@ -263,47 +301,73 @@ export default function UploadPage() {
 
   // ---- 模型库导入 ----
   const refreshImports = useCallback(async () => {
+    if (importFetchingRef.current) return
+    importFetchingRef.current = true
     try {
       const data = await uploadApi.listImports()
-      setImportTasks(data.tasks || [])
-    } catch { /* 静默失败 */ }
+      if (mountedRef.current) setImportTasks(data.tasks || [])
+    } catch {
+      // 后台轮询静默失败，下一轮继续；401 由 API 层统一处理
+    } finally {
+      importFetchingRef.current = false
+    }
   }, [])
 
-  useEffect(() => { refreshImports() }, [refreshImports])
+  useEffect(() => {
+    refreshImports()
+  }, [refreshImports])
 
   const hasActiveImport = importTasks.some(t => ['downloading', 'pending'].includes(t.status))
 
   useEffect(() => {
-    if (!hasActiveImport) return
-    const timer = setInterval(refreshImports, 2000)
-    return () => clearInterval(timer)
+    if (!hasActiveImport) return undefined
+    let active = true
+    let timer = null
+
+    const poll = async () => {
+      await refreshImports()
+      // 上次请求结束后再计时，避免慢响应造成轮询重叠
+      if (active) timer = setTimeout(poll, 2000)
+    }
+    poll()
+
+    return () => {
+      active = false
+      if (timer) clearTimeout(timer)
+    }
   }, [hasActiveImport, refreshImports])
 
   const startImport = async () => {
-    if (!repoId.trim()) {
-      toast('请输入模型仓库名称', 'warning')
-      return
-    }
+    if (!repoId.trim() || importStartingRef.current) return
+    importStartingRef.current = true
     setImporting(true)
     try {
       await uploadApi.importModel({ repo_id: repoId.trim(), source: importSource })
+      if (!mountedRef.current) return
       toast('导入任务已创建，开始下载', 'success')
       setRepoId('')
-      refreshImports()
+      await refreshImports()
     } catch (err) {
       toast(`导入失败: ${err.message}`, 'error')
     } finally {
-      setImporting(false)
+      importStartingRef.current = false
+      if (mountedRef.current) setImporting(false)
     }
   }
 
   const cancelImport = async (taskId) => {
+    if (importCancellingRef.current) return
+    importCancellingRef.current = true
+    setCancellingImportId(taskId)
     try {
       await uploadApi.cancelImport(taskId)
       toast('已请求取消', 'warning')
-      refreshImports()
+      await refreshImports()
     } catch (err) {
       toast(`取消失败: ${err.message}`, 'error')
+    } finally {
+      importCancellingRef.current = false
+      if (mountedRef.current) setCancellingImportId(null)
     }
   }
 
@@ -467,9 +531,9 @@ export default function UploadPage() {
                     <Button onClick={handlePause} variant="outline" className="flex-1">
                       {paused ? <><Play className="w-4 h-4" /> 继续</> : <><Pause className="w-4 h-4" /> 暂停</>}
                     </Button>
-                    <Button onClick={handleCancel} variant="danger" className="flex-1">
+                    <Button onClick={handleCancel} variant="danger" className="flex-1" loading={cancelling}>
                       <Trash2 className="w-4 h-4" />
-                      取消
+                      取消上传
                     </Button>
                   </>
                 )}
@@ -552,13 +616,16 @@ export default function UploadPage() {
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <span className={`text-xs font-medium ${st.color}`}>{st.label}</span>
-                      {t.status === 'downloading' && (
+                      {['downloading', 'pending'].includes(t.status) && (
                         <button
                           onClick={() => cancelImport(t.task_id)}
-                          className="p-1 rounded hover:bg-slate-700 text-slate-500"
+                          disabled={Boolean(cancellingImportId)}
+                          className="p-1 rounded hover:bg-slate-700 text-slate-500 disabled:opacity-50"
                           title="取消导入"
                         >
-                          <X className="w-3.5 h-3.5" />
+                          {cancellingImportId === t.task_id
+                            ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            : <X className="w-3.5 h-3.5" />}
                         </button>
                       )}
                     </div>

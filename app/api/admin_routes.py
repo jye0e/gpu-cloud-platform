@@ -8,10 +8,11 @@
 注意：管理端接口使用独立的 admin token 鉴权，与租户 token 隔离
 """
 
+import secrets
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Header, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Header, Request, status
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -19,30 +20,37 @@ from app.core.auth import (
     generate_tenant_id,
     generate_api_key,
     hash_token,
-    generate_access_token,
 )
 from app.core.logging import logger, log_audit
 from app.database import get_db
-from app.models import Tenant, TenantStatus
+from app.models import (
+    DeployedService,
+    ImportStatus,
+    ImportTask,
+    Node,
+    ServiceStatus,
+    Tenant,
+    TenantStatus,
+    UploadStatus,
+    UploadTask,
+)
 from app.api.schemas import (
     CreateTenantRequest,
     CreateTenantResponse,
     TenantInfoResponse,
     UpdateTenantQuotaRequest,
+    RotateApiKeyResponse,
 )
 from app.services.resource_service import get_gpu_resource_overview
 
 router = APIRouter(prefix="/admin", tags=["管理端"])
 
-# 管理端 Token（生产环境务必通过环境变量设置）
-ADMIN_TOKEN = "admin-secret-token-change-in-production"
-
-
 async def verify_admin_token(
     x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
 ):
-    """验证管理端 Token"""
-    if not x_admin_token or x_admin_token != ADMIN_TOKEN:
+    if not settings.ADMIN_TOKEN or not x_admin_token or not secrets.compare_digest(
+        x_admin_token, settings.ADMIN_TOKEN
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="管理端 Token 无效",
@@ -64,14 +72,12 @@ async def create_tenant(
     # 生成租户凭证
     tenant_id = generate_tenant_id()
     api_key = generate_api_key()
-    access_token = generate_access_token(tenant_id, api_key)
 
-    # 创建租户记录（Token 存哈希）
     tenant = Tenant(
         tenant_id=tenant_id,
         name=req.name,
-        token_hash=hash_token(access_token),
-        api_key=api_key,
+        token_hash="",
+        api_key_hash=hash_token(api_key),
         status=TenantStatus.ACTIVE,
         gpu_memory_util=req.gpu_memory_util,
         max_model_len=req.max_model_len,
@@ -85,11 +91,11 @@ async def create_tenant(
 
     logger.info(f"创建租户 | tenant_id={tenant_id} name={req.name}")
 
+    await log_audit(db, None, "admin.tenant.create", tenant_id, {"name": req.name})
     return CreateTenantResponse(
         tenant_id=tenant_id,
         name=req.name,
         api_key=api_key,
-        access_token=access_token,
         status=TenantStatus.ACTIVE.value,
     )
 
@@ -100,17 +106,20 @@ async def create_tenant(
     summary="查看所有租户",
 )
 async def list_tenants(
+    include_deleted: bool = False,
     _auth: bool = Depends(verify_admin_token),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(select(Tenant).order_by(Tenant.created_at.desc()))
+    query = select(Tenant).order_by(Tenant.created_at.desc())
+    if not include_deleted:
+        query = query.where(Tenant.status != TenantStatus.DELETED)
+    result = await db.execute(query)
     tenants = result.scalars().all()
 
     return [
         TenantInfoResponse(
             tenant_id=t.tenant_id,
             name=t.name,
-            api_key=t.api_key,
             status=t.status.value if hasattr(t.status, 'value') else str(t.status),
             gpu_memory_util=t.gpu_memory_util,
             max_model_len=t.max_model_len,
@@ -155,6 +164,30 @@ async def get_tenant(
     )
 
 
+@router.post(
+    "/tenants/{tenant_id}/rotate-key",
+    response_model=RotateApiKeyResponse,
+    summary="轮换租户 API Key",
+    description="旧 API Key 与已签发 JWT 立即失效；新 Key 仅在本次响应中出现，数据库只保存哈希。",
+)
+async def rotate_tenant_api_key(
+    tenant_id: str,
+    _auth: bool = Depends(verify_admin_token),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Tenant).where(Tenant.tenant_id == tenant_id))
+    tenant = result.scalar_one_or_none()
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="租户不存在")
+
+    api_key = generate_api_key()
+    tenant.api_key_hash = hash_token(api_key)
+    tenant.credential_version += 1
+    await db.flush()
+    await log_audit(db, None, "admin.tenant.rotate_key", tenant_id)
+    return RotateApiKeyResponse(tenant_id=tenant_id, api_key=api_key)
+
+
 @router.patch(
     "/tenants/{tenant_id}/status",
     summary="修改租户状态",
@@ -179,6 +212,44 @@ async def update_tenant_status(
             status_code=400,
             detail=f"无效状态: {new_status}，可选: active/suspended/deleted",
         )
+
+    # 删除前置校验：存在容器或进行中任务时拒绝，避免留下无人可操作的孤儿资源
+    if tenant.status == TenantStatus.DELETED:
+        svc_result = await db.execute(
+            select(func.count()).select_from(DeployedService).where(
+                DeployedService.tenant_id == tenant.id,
+                DeployedService.status.in_([
+                    ServiceStatus.PENDING,
+                    ServiceStatus.DEPLOYING,
+                    ServiceStatus.RUNNING,
+                    ServiceStatus.SLEEPING,
+                ]),
+            )
+        )
+        svc_count = svc_result.scalar() or 0
+        upload_result = await db.execute(
+            select(func.count()).select_from(UploadTask).where(
+                UploadTask.tenant_id == tenant.id,
+                UploadTask.status == UploadStatus.UPLOADING,
+            )
+        )
+        upload_count = upload_result.scalar() or 0
+        import_result = await db.execute(
+            select(func.count()).select_from(ImportTask).where(
+                ImportTask.tenant_id == tenant.id,
+                ImportTask.status.in_([ImportStatus.PENDING, ImportStatus.DOWNLOADING]),
+            )
+        )
+        import_count = import_result.scalar() or 0
+        if svc_count or upload_count or import_count:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"租户仍有未清理资源：{svc_count} 个服务记录、"
+                    f"{upload_count} 个进行中上传、{import_count} 个进行中导入。"
+                    "请先让租户删除服务并等待任务结束（或先置为暂停），再执行删除"
+                ),
+            )
 
     await db.flush()
     logger.info(f"租户状态更新 | tenant_id={tenant_id} status={new_status}")
@@ -226,10 +297,76 @@ async def update_tenant_quota(
 
 @router.get(
     "/gpu/overview",
-    summary="查看整机 GPU 资源",
-    description="查看所有 GPU 的显存使用情况",
+    summary="查看 GPU 资源",
+    description="集群模式返回所有节点聚合的 GPU 显存快照，单机模式返回本机 GPU",
 )
 async def get_gpu_overview(
     _auth: bool = Depends(verify_admin_token),
 ):
     return await get_gpu_resource_overview()
+
+
+@router.get(
+    "/nodes",
+    summary="查看集群节点列表",
+    description="列出所有已注册计算节点及其状态、GPU 概况、最后心跳时间",
+)
+async def list_nodes(
+    _auth: bool = Depends(verify_admin_token),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Node).order_by(Node.created_at.desc()))
+    nodes = result.scalars().all()
+
+    return {
+        "nodes": [
+            {
+                "node_id": n.id,
+                "name": n.name,
+                "ip": n.ip,
+                "agent_port": n.agent_port,
+                "status": n.status.value if hasattr(n.status, "value") else str(n.status),
+                "gpu_count": len(n.gpu_json or {}),
+                "gpu_total_free_mb": sum(
+                    g.get("free_mb", 0) for g in (n.gpu_json or {}).values()
+                ),
+                "container_count": len(n.container_json or []),
+                "last_heartbeat": n.last_heartbeat.isoformat() if n.last_heartbeat else None,
+                "created_at": n.created_at.isoformat(),
+            }
+            for n in nodes
+        ],
+        "total": len(nodes),
+    }
+
+
+@router.delete(
+    "/nodes/{node_id}",
+    summary="移除节点",
+    description="从集群中移除节点记录。节点上存在任何部署服务（含已停止/异常）时拒绝移除，需先删除相关服务。",
+)
+async def remove_node(
+    node_id: int,
+    _auth: bool = Depends(verify_admin_token),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Node).where(Node.id == node_id))
+    node = result.scalar_one_or_none()
+    if node is None:
+        raise HTTPException(status_code=404, detail="节点不存在")
+
+    # 有服务引用时 FK 会拒绝删除；即使允许级联也会让历史服务失去节点上下文，故显式拦截
+    ref = await db.execute(
+        select(func.count()).select_from(DeployedService).where(
+            DeployedService.node_id == node_id
+        )
+    )
+    if (ref.scalar() or 0) > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"节点 {node.name} 上存在部署服务记录，请先在服务列表删除相关服务",
+        )
+
+    await db.delete(node)
+    logger.info(f"节点已移除 | node={node.name} ip={node.ip}")
+    return {"message": f"节点 {node.name} 已移除"}

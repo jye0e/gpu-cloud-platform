@@ -19,10 +19,18 @@ export default function ResourcesPage() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
+    let active = true
     resourceApi.overview()
-      .then(setData)
+      .then(data => {
+        if (active) setData(data)
+      })
       .catch(() => {})
-      .finally(() => setLoading(false))
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
   }, [])
 
   if (loading) return <PageLoader />
