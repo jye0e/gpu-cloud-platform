@@ -35,7 +35,8 @@ class CreateUploadRequest(BaseModel):
     chunk_size: int = Field(
         default=10485760,
         description="分片大小（字节），默认10MB",
-        gt=0,
+        ge=1048576,
+        le=16 * 1024 * 1024,
     )
     files: Optional[list[UploadFileSpec]] = Field(
         None,

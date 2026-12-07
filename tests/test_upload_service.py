@@ -41,8 +41,8 @@ async def _tenant(db, tenant_id):
 
 async def test_concurrent_chunks_and_complete(env):
     factory, tenant_id, root = env
-    content = b"abcdefghij" * 100
-    chunk_size = 256
+    content = b"x" * (upload_service.MIN_CHUNK_SIZE + 17)
+    chunk_size = upload_service.MIN_CHUNK_SIZE
     async with factory() as db:
         tenant = await _tenant(db, tenant_id)
         task = await upload_service.create_upload_task(
@@ -72,35 +72,51 @@ async def test_concurrent_chunks_and_complete(env):
         assert model.file_sha256 == hashlib.sha256(content).hexdigest()
 
 
+async def test_rejects_too_small_chunk_size(env):
+    factory, tenant_id, _ = env
+    async with factory() as db:
+        tenant = await _tenant(db, tenant_id)
+        with pytest.raises(ValueError, match="分片大小"):
+            await upload_service.create_upload_task(
+                db,
+                tenant,
+                "small.safetensors",
+                upload_service.MIN_CHUNK_SIZE,
+                upload_service.MIN_CHUNK_SIZE - 1,
+            )
+
 async def test_duplicate_model_and_hash_failure_do_not_publish(env):
     factory, tenant_id, root = env
+    size = upload_service.MIN_CHUNK_SIZE
+    good_content = b"good".ljust(size, b"x")
+    bad_content = b"data".ljust(size, b"x")
     async with factory() as db:
         tenant = await _tenant(db, tenant_id)
         first = await upload_service.create_upload_task(
-            db, tenant, "same.safetensors", 4, 4
+            db, tenant, "same.safetensors", size, size
         )
-        await upload_service.upload_chunk(db, tenant, first.task_id, 0, b"good")
+        await upload_service.upload_chunk(db, tenant, first.task_id, 0, good_content)
         model = await upload_service.complete_upload(
-            db, tenant, first.task_id, hashlib.sha256(b"good").hexdigest()
+            db, tenant, first.task_id, hashlib.sha256(good_content).hexdigest()
         )
         await db.commit()
 
         with pytest.raises(ValueError, match="已存在"):
             await upload_service.create_upload_task(
-                db, tenant, "same.safetensors", 4, 4
+                db, tenant, "same.safetensors", size, size
             )
 
         bad = await upload_service.create_upload_task(
-            db, tenant, "bad.safetensors", 4, 4
+            db, tenant, "bad.safetensors", size, size
         )
-        await upload_service.upload_chunk(db, tenant, bad.task_id, 0, b"data")
+        await upload_service.upload_chunk(db, tenant, bad.task_id, 0, bad_content)
         await db.commit()
         with pytest.raises(ValueError, match="SHA256"):
             await upload_service.complete_upload(
                 db, tenant, bad.task_id, "0" * 64
             )
         assert not (root / "tnt_upload" / "models" / "bad.safetensors").exists()
-        assert (root / "tnt_upload" / "models" / "same.safetensors").read_bytes() == b"good"
+        assert Path(model.model_path).read_bytes() == good_content
 
 
 async def test_concurrent_upload_init_respects_quota(env, monkeypatch):
@@ -110,7 +126,7 @@ async def test_concurrent_upload_init_respects_quota(env, monkeypatch):
         tenant.storage_quota_gb = 1
         await db.commit()
 
-    # 用 1GB 配额的极小替代值不能直接改 GB 字段，因此构造已提交记录占 1GB-8 字节。
+    # 构造已提交记录占 1GB-(最小分片+8 字节)，使第一个任务通过、第二个任务超配额。
     async with factory() as db:
         db.add(TenantModel(
             tenant_id=tenant_id,
@@ -118,7 +134,7 @@ async def test_concurrent_upload_init_respects_quota(env, monkeypatch):
             served_model_name="existing",
             model_path=str(root / "existing"),
             model_format="safetensors",
-            file_size_bytes=1024**3 - 8,
+            file_size_bytes=1024**3 - upload_service.MIN_CHUNK_SIZE - 8,
         ))
         await db.commit()
 
@@ -126,7 +142,7 @@ async def test_concurrent_upload_init_respects_quota(env, monkeypatch):
         async with factory() as db:
             tenant = await _tenant(db, tenant_id)
             task = await upload_service.create_upload_task(
-                db, tenant, name, 8, 8
+                db, tenant, name, upload_service.MIN_CHUNK_SIZE, upload_service.MIN_CHUNK_SIZE
             )
             await db.commit()
             return task.task_id

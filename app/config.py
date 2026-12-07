@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     # --- GPU 配置 ---
     GPU_MEMORY_RESERVE_MB: int = 2048
     MAX_TENANTS_PER_GPU: int = 2
+    # 单容器资源上限，防止租户通过部署参数耗尽宿主机
+    MAX_CONTAINER_MEMORY_GB: float = 64
+    MAX_CONTAINER_CPU: float = 16
     # 调度选卡策略：binpack = 优先填满已占用的卡（碎片最少）；spread = 优先摊开到空闲卡
     SCHEDULING_STRATEGY: str = "spread"
 
@@ -174,8 +177,14 @@ class Settings(BaseSettings):
             errors.append("INTERNAL_API_TOKEN 至少需要 32 字符")
         if self.CORS_ALLOW_ORIGINS.strip() == "*":
             errors.append("CORS_ALLOW_ORIGINS 不允许为 *")
+        if self.JWT_ALGORITHM not in {"HS256", "HS384", "HS512"}:
+            errors.append("JWT_ALGORITHM 仅允许 HS256/HS384/HS512")
+        if self.NODE_INFERENCE_BIND_IP in {"0.0.0.0", "::"}:
+            errors.append("NODE_INFERENCE_BIND_IP 不允许绑定通配地址")
         if self.APP_DEBUG:
             errors.append("生产环境必须关闭 APP_DEBUG")
+        if self.MAX_CONTAINER_MEMORY_GB <= 0 or self.MAX_CONTAINER_CPU <= 0:
+            errors.append("容器 CPU/内存上限必须大于 0")
         if self.DATABASE_URL.startswith("sqlite"):
             errors.append("生产环境必须使用 PostgreSQL，不允许 SQLite")
         if not self.REDIS_URL:

@@ -75,7 +75,7 @@ async def _node_ledger(db: AsyncSession, node: Node) -> dict[str, float]:
         if size_mb > 0:
             per_gpu = size_mb * 1.1 / len(gpu_ids)
         else:
-            total = gpu_json.get(gpu_ids[0], {}).get("total_mb", 0)
+            total = gpu_json.get(gid, {}).get("total_mb", 0)
             util = (svc.deploy_params or {}).get("gpu_memory_utilization", 0.4)
             per_gpu = total * util
         for gid in gpu_ids:

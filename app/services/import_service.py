@@ -259,6 +259,23 @@ async def _claim_task(task_id: str) -> ImportTask | None:
         task = await db.scalar(select(ImportTask).where(ImportTask.task_id == task_id))
         if task is None or task.status not in (ImportStatus.PENDING, ImportStatus.DOWNLOADING):
             return None
+        if task.cancel_requested:
+            temp_dir = Path(task.temp_dir).resolve()
+            expected_parent = temp_dir.parent
+            if temp_dir.name != task.task_id or not temp_dir.name.startswith("import_"):
+                raise ValueError("导入临时目录名称不安全")
+            await asyncio.to_thread(
+                remove_task_directory, temp_dir, expected_parent, task.task_id
+            )
+            task.status = ImportStatus.CANCELLED
+            task.error_message = "用户取消导入"
+            task.reserved_bytes = 0
+            task.current_file = None
+            task.worker_id = None
+            task.lease_token = None
+            task.completed_at = utcnow()
+            await db.commit()
+            return None
         if task.heartbeat_at and now - task.heartbeat_at < timedelta(seconds=LEASE_SECONDS):
             if task.worker_id and task.lease_token and task.task_id in _runtimes:
                 return None
@@ -267,6 +284,7 @@ async def _claim_task(task_id: str) -> ImportTask | None:
             .where(
                 ImportTask.id == task.id,
                 ImportTask.status.in_([ImportStatus.PENDING, ImportStatus.DOWNLOADING]),
+                ImportTask.cancel_requested.is_(False),
                 or_(
                     ImportTask.heartbeat_at.is_(None),
                     ImportTask.heartbeat_at <= now - timedelta(seconds=LEASE_SECONDS),
@@ -368,6 +386,18 @@ async def _finish_failure(task_id: str, runtime: ImportRuntime, message: str, ca
         task = await db.scalar(select(ImportTask).where(ImportTask.task_id == task_id))
         if task is None or task.lease_token != runtime.lease_token:
             return
+        temp_dir = Path(task.temp_dir).resolve()
+        expected_parent = temp_dir.parent
+        if temp_dir.name != task_id or not temp_dir.name.startswith("import_"):
+            raise ValueError("导入临时目录名称不安全")
+        await asyncio.to_thread(
+            remove_task_directory, temp_dir, expected_parent, task_id
+        )
+
+    async with async_session_factory() as db:
+        task = await db.scalar(select(ImportTask).where(ImportTask.task_id == task_id))
+        if task is None or task.lease_token != runtime.lease_token:
+            return
         task.status = ImportStatus.CANCELLED if cancelled else ImportStatus.FAILED
         task.error_message = message[:4000]
         task.reserved_bytes = 0
@@ -378,17 +408,6 @@ async def _finish_failure(task_id: str, runtime: ImportRuntime, message: str, ca
         task.lease_token = None
         task.completed_at = utcnow()
         await db.commit()
-
-    try:
-        temp_dir = Path(task.temp_dir).resolve()
-        expected_parent = temp_dir.parent
-        if temp_dir.name != task_id or not temp_dir.name.startswith("import_"):
-            raise ValueError("导入临时目录名称不安全")
-        await asyncio.to_thread(
-            remove_task_directory, temp_dir, expected_parent, task_id
-        )
-    except Exception as exc:
-        logger.error(f"导入失败目录清理异常 | task={task_id} error={exc}")
 
 
 async def _complete_import(task_id: str, runtime: ImportRuntime):
@@ -461,6 +480,7 @@ async def _run_import(task_id: str):
         return
     claimed = await _claim_task(task_id)
     if claimed is None:
+        _runtimes.pop(task_id, None)
         return
     task = claimed
     runtime.worker_id = task.worker_id or ""
@@ -506,6 +526,9 @@ async def _run_import(task_id: str):
         await _complete_import(task_id, runtime)
         logger.info(f"模型导入完成 | task={task_id}")
     except asyncio.CancelledError:
+        workers = list(runtime.workers)
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
         await _finish_failure(task_id, runtime, "用户取消导入", cancelled=True)
     except Exception as exc:
         logger.exception(f"模型导入失败 | task={task_id}")

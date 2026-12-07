@@ -8,6 +8,7 @@ import asyncio
 import time
 import uuid
 from typing import Optional
+from urllib.parse import urlsplit
 
 import redis.asyncio as aioredis
 
@@ -37,7 +38,11 @@ async def init_redis() -> None:
         return
     redis_client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
     await redis_client.ping()
-    logger.info(f"Redis 连接成功 | {settings.REDIS_URL}")
+    parsed = urlsplit(settings.REDIS_URL)
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    auth = ":***@" if parsed.username else ""
+    logger.info(f"Redis 连接成功 | {parsed.scheme}://{auth}{host}{port}{parsed.path}")
 
 
 async def close_redis() -> None:

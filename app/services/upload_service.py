@@ -45,8 +45,14 @@ from app.services.storage_service import ensure_storage_available
 # 分片大小常量（默认 10MB）
 DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024
 
+# 过小的分片会制造海量文件和元数据，完成上传时逐片扫描也会拖垮进程
+MIN_CHUNK_SIZE = 1 * 1024 * 1024
+
 # 分片大小上限：分片数据会整体读入内存，超大分片可打爆服务进程
 MAX_CHUNK_SIZE = 16 * 1024 * 1024
+
+# 50GB 默认配额按 1MB 最小分片也只有 51200 片；显式上限用于防御异常旧数据
+MAX_TOTAL_CHUNKS = 100_000
 
 # 多文件模型清单文件名（存于任务临时目录）
 MANIFEST_NAME = "manifest.json"
@@ -204,8 +210,11 @@ async def create_upload_task(
     租户发起上传前先调用此接口，获取 task_id 和分片方案
     files: 多文件清单（存入 manifest.json），缺省为单文件模式
     """
-    if chunk_size > MAX_CHUNK_SIZE:
-        raise ValueError(f"分片大小超过上限: {MAX_CHUNK_SIZE // (1024 * 1024)}MB")
+    if not MIN_CHUNK_SIZE <= chunk_size <= MAX_CHUNK_SIZE:
+        raise ValueError(
+            f"分片大小必须在 {MIN_CHUNK_SIZE // (1024 * 1024)}-"
+            f"{MAX_CHUNK_SIZE // (1024 * 1024)}MB 之间"
+        )
     if total_size <= 0 or total_size > tenant.storage_quota_gb * 1024**3:
         raise ValueError("文件总大小无效或超过租户存储配额")
     try:
@@ -255,6 +264,8 @@ async def create_upload_task(
 
         await ensure_storage_available(db, tenant, total_size)
         total_chunks = (total_size + chunk_size - 1) // chunk_size
+        if total_chunks > MAX_TOTAL_CHUNKS:
+            raise ValueError(f"分片数量超过上限：{MAX_TOTAL_CHUNKS}")
         temp_dir = _get_tenant_temp(tenant.tenant_id) / task_id
         await asyncio.to_thread(temp_dir.mkdir, parents=True, exist_ok=False)
         if files:

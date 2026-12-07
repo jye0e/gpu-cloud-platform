@@ -68,7 +68,20 @@ async def inference_proxy(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    body = await request.body()
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            declared_length = int(content_length)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="非法 Content-Length") from None
+        if declared_length < 0 or declared_length > MAX_INFERENCE_BODY:
+            raise HTTPException(status_code=413, detail="推理请求体超过 8MB 上限")
+    body_buffer = bytearray()
+    async for chunk in request.stream():
+        if len(body_buffer) + len(chunk) > MAX_INFERENCE_BODY:
+            raise HTTPException(status_code=413, detail="推理请求体超过 8MB 上限")
+        body_buffer.extend(chunk)
+    body = bytes(body_buffer)
     if len(body) > MAX_INFERENCE_BODY:
         raise HTTPException(status_code=413, detail="推理请求体超过 8MB 上限")
 

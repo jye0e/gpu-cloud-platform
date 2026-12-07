@@ -146,6 +146,8 @@ admin-secret-token-change-in-production
 | `GPU_MEMORY_RESERVE_MB` | 2048 | 系统预留显存(MB) |
 | `IDLE_TIMEOUT_MINUTES` | 30 | 闲置服务自动休眠时间 |
 | `GATEWAY_RATE_LIMIT` | 100 | 全局 QPS 上限 |
+| `MAX_CONTAINER_MEMORY_GB` | 64 | 单容器内存上限(GB) |
+| `MAX_CONTAINER_CPU` | 16 | 单容器 CPU 上限 |
 
 ### 推理引擎镜像
 

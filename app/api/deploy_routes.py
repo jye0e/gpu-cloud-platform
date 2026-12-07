@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.auth import get_current_tenant
 from app.core.logging import logger, log_audit
 from app.database import get_db
@@ -118,6 +119,10 @@ async def deploy_model(
         raise HTTPException(status_code=400, detail="GPU 显存利用率超过租户上限")
     if req.deploy_params.max_model_len > tenant.max_model_len:
         raise HTTPException(status_code=400, detail="max_model_len 超过租户上限")
+    if req.deploy_params.memory_limit_gb > settings.MAX_CONTAINER_MEMORY_GB:
+        raise HTTPException(status_code=400, detail="memory_limit_gb 超过平台上限")
+    if req.deploy_params.cpu_limit > settings.MAX_CONTAINER_CPU:
+        raise HTTPException(status_code=400, detail="cpu_limit 超过平台上限")
     if req.engine_type == "custom" and not req.custom_image:
         raise HTTPException(status_code=400, detail="自定义引擎必须提供 custom_image")
 
